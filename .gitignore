@@ -1,0 +1,17 @@
+# Visual Studio
+.vs/
+*.user
+
+# 构建产物
+obj/
+bin/
+
+# 参考 SDK 库(约 180MB, 不参与链接, 不入库)
+lib/
+
+# 会话备份
+backups/
+
+# 日志/临时
+*.log
+*.tmp

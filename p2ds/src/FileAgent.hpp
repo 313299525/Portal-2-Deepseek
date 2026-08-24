@@ -1,0 +1,70 @@
+﻿#pragma once
+
+// ============================================================================
+// FileAgent -- 智能体文件操作 + 控制台命令执行: 让 DeepSeek 通过回复中的
+// 命令读写沙盒文件, 并能执行游戏控制台命令
+//
+// 命令协议(在回复中单独成行, 可多次出现; 关键词刻意从简, 减少输出 token):
+//   <<R:文件名>>              读取 p2ds_content\files\ 下的文本文件;
+//                            插件会把内容作为新一条用户消息追加进对话(并记入历史)
+//   <<RL:文件名>>             只读 p2ds_content\level_description\ 下的关卡描述
+//                            文件(文件名与地图名一致, 如 sp_a1_intro1.txt;
+//                            内容构建期内嵌 DLL, 插件启动时按需释放, 只读);
+//                            读取结果同样作为新用户消息追加进对话
+//   <<SEE:文件名>>            识图(2026-08-23): 只读 p2ds_content\screenshots\ 下的
+//                            截图(带扩展名按字面找: .jpg/.jpeg/.png 均可; 无扩展
+//                            名自动补 .jpg 再试 .tga; .tga 不支持, 视觉模型吃不了),
+//                            交给视觉模型返回文字描述; 插件会挂起工具循环, 描述
+//                            回来后作为新用户消息追加进对话再继续回答
+//   <<W:文件名>>
+//   要写入的内容(多行)
+//   <<E>>                    写入结束标记
+//   <<C:命令文本>>            执行游戏控制台命令(如 <<C:sv_cheats 1>>,
+//                            <<C:bind "x" "say hello">>);
+//                            命令文本会原样传给引擎(引号/括号/分号/逗号等
+//                            控制台语法字符全部保留, 不做转义/过滤), 执行结果
+//                            记入历史; 命令文本长度上限 512 字符
+//
+// 安全约束:
+//   - 文件名: 不含路径分隔符/危险字符/"..", 长度 <= 64; 禁止单双引号/括号/
+//     分号/逗号/尖括号/竖线等控制台与脚本解析器特殊字符(防止命令经游戏控制台
+//     传参时被拆断/误解析); 读写上限 8KB; level_description 目录只读
+//   - 控制台命令文本: 与文件名不同, 允许引号/括号/分号/逗号(控制台语法需要),
+//     由 P2dsUI 注入的执行通道原样执行:
+//       优先 ExecuteClientCmd(虚表 104, SAR 9568)——与玩家控制台输入同路径,
+//       **不检查 FCVAR_CLIENTCMD_CAN_EXECUTE**, map/changelevel 等受保护命令
+//       可正常执行(2026-08-21 实测: ClientCmd 路径被该标志拦截 "prevented
+//       running command: map");
+//       退路 ClientCmd(虚表 7)——会做 FCVAR 检查, 受保护命令会被拒绝.
+// 执行结果通过 ProcessCommands 的 result 输出, 由 P2dsUI 作为新轮次继续提问.
+// ============================================================================
+
+namespace p2dsagent {
+
+// 控制台命令执行函数指针(注入: 来自 P2dsUI 的 IVEngineClient, thiscall)
+typedef void (__thiscall* FnConsoleExec)(void* thisptr, const char* szCmdString);
+
+// 创建沙盒目录 p2ds_content\files\ 与关卡描述目录 level_description\(Init 时调用)
+bool Init(const char* contentDir);
+
+// 注入引擎客户端对象与执行函数指针(供 <<C:>> 执行控制台命令):
+//   execChecked   = ClientCmd(虚表 7, 带 FCVAR 检查)
+//   execUnchecked = ExecuteClientCmd(虚表 104, 不带 FCVAR 检查, 玩家输入同路径)
+void SetConsoleExec(void* engineClient, FnConsoleExec execChecked,
+                    FnConsoleExec execUnchecked);
+
+// 截图实际文件名提供者(2026-08-23): P2dsUI 注入; DoExec 执行 p2ds_screenshot 后
+// 把真实文件名(重名自动 _1/_2)附加到命令结果里, 模型才能用对名字发 <<SEE:>>.
+typedef const char* (*FnScreenshotNameProvider)();
+void SetScreenshotNameProvider(FnScreenshotNameProvider fn);
+
+// 扫描 reply 中的文件命令并执行; 执行结果追加写入 result(0 结尾);
+// 返回执行的命令数(0 = 无命令, 调用方可跳过后续处理)
+int ProcessCommands(const char* reply, char* result, size_t cap);
+
+// <<SEE:>> 挂起查询: ProcessCommands 返回后调用. 若回复里含 <<SEE:>>, 返回 true
+// 并把图片完整路径与显示名(去扩展名)写出(只可取一次, 取后清空); 无 SEE 命令时
+// 返回 false. 图片的网络识别由 P2dsUI/P2dsNet 异步执行, 本模块只做文件定位.
+bool TakePendingSee(char* pathOut, size_t pathCap, char* nameOut, size_t nameCap);
+
+} // namespace p2dsagent
