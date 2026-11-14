@@ -15,3 +15,8 @@ backups/
 # 日志/临时
 *.log
 *.tmp
+
+# DeepSeek 官方文档本地镜像(体积大, 且是他家版权内容; 用 docs/deepseek-api/fetch-docs.ps1 现场抓)
+docs/deepseek-api/zh-cn/
+docs/deepseek-api/en/
+docs/deepseek-api/_sitemap.xml

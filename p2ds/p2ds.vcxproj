@@ -73,7 +73,7 @@
       <Command>powershell -NoProfile -ExecutionPolicy Bypass -File "$(ProjectDir)gen_prompt.ps1" "$(ProjectDir)assets\system_prompt.txt" "$(ProjectDir)src\P2dsPromptData.hpp"&#xD;&#xA;powershell -NoProfile -ExecutionPolicy Bypass -File "$(ProjectDir)gen_levels.ps1" "$(ProjectDir)assets\level_description" "$(ProjectDir)src\P2dsLevelData.hpp"</Command>
     </PreBuildEvent>
     <PostBuildEvent>
-      <Command>if exist "D:\SteamLibrary\steamapps\common\Portal 2\portal2.exe" copy /Y "$(TargetPath)" "D:\SteamLibrary\steamapps\common\Portal 2\p2ds.dll"</Command>
+      <Command>if exist "D:\SteamLibrary\steamapps\common\Portal 2\portal2.exe" copy /Y "$(TargetPath)" "D:\SteamLibrary\steamapps\common\Portal 2\p2ds.dll"&#xD;&#xA;if errorlevel 1 (echo [p2ds] DLL copy failed - is Portal 2 already running? close it, then rebuild) else (if exist "D:\SteamLibrary\steamapps\common\Portal 2\portal2.exe" start "" "D:\SteamLibrary\steamapps\common\Portal 2\portal2.exe" -hijack -allowmultiple -novid -highpriority -nojoy -freq 240 -console -preload +fps_max 100 -lang schinese +plugin_load p2ds)</Command>
     </PostBuildEvent>
   </ItemDefinitionGroup>
   <ItemDefinitionGroup Condition="'$(Configuration)|$(Platform)'=='Release|Win32'">
@@ -103,7 +103,7 @@
       <Command>powershell -NoProfile -ExecutionPolicy Bypass -File "$(ProjectDir)gen_prompt.ps1" "$(ProjectDir)assets\system_prompt.txt" "$(ProjectDir)src\P2dsPromptData.hpp"&#xD;&#xA;powershell -NoProfile -ExecutionPolicy Bypass -File "$(ProjectDir)gen_levels.ps1" "$(ProjectDir)assets\level_description" "$(ProjectDir)src\P2dsLevelData.hpp"</Command>
     </PreBuildEvent>
     <PostBuildEvent>
-      <Command>if exist "D:\SteamLibrary\steamapps\common\Portal 2\portal2.exe" copy /Y "$(TargetPath)" "D:\SteamLibrary\steamapps\common\Portal 2\p2ds.dll"</Command>
+      <Command>if exist "D:\SteamLibrary\steamapps\common\Portal 2\portal2.exe" copy /Y "$(TargetPath)" "D:\SteamLibrary\steamapps\common\Portal 2\p2ds.dll"&#xD;&#xA;if errorlevel 1 (echo [p2ds] DLL copy failed - is Portal 2 already running? close it, then rebuild) else (if exist "D:\SteamLibrary\steamapps\common\Portal 2\portal2.exe" start "" "D:\SteamLibrary\steamapps\common\Portal 2\portal2.exe" -hijack -allowmultiple -novid -highpriority -nojoy -freq 240 -console -preload +fps_max 100 -lang schinese +plugin_load p2ds)</Command>
     </PostBuildEvent>
   </ItemDefinitionGroup>
   <ItemGroup>
@@ -121,11 +121,15 @@
     <ClInclude Include="src\ConCmd.hpp" />
     <ClInclude Include="src\Console.hpp" />
     <ClInclude Include="src\P2dsNet.hpp" />
+    <ClInclude Include="src\P2dsVoice.hpp" />
+    <ClInclude Include="src\P2dsAsr.hpp" />
   </ItemGroup>
   <ItemGroup>
     <ClCompile Include="src\p2ds.cpp" />
     <ClCompile Include="src\P2dsUI.cpp" />
     <ClCompile Include="src\P2dsNet.cpp" />
+    <ClCompile Include="src\P2dsVoice.cpp" />
+    <ClCompile Include="src\P2dsAsr.cpp" />
     <ClCompile Include="src\ChatHistory.cpp" />
     <ClCompile Include="src\FileAgent.cpp" />
     <ClCompile Include="src\PlayerMeta.cpp" />

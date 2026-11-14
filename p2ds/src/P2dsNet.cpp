@@ -77,6 +77,14 @@ volatile LONG g_State = 0;    // 0=空闲 1=测试中 2=成功 3=失败
 char          g_Message[128] = {0};
 HANDLE        g_Thread = nullptr;
 
+// 进行中的连接测试请求句柄(取消用, 2026-08-24): 工作线程创建请求后登记,
+// 退出前"取出"; 主线程 CancelTestRequest 同样取出并关闭——与 g_ChatActiveReq
+// 同款 InterlockedExchangePointer 唯一关闭者语义, 绝不双关.
+// 之前测试线程没有取消机制: p2ds_exit 卸载时 Shutdown 只能干等它
+// (最多 10s 超时), 超时后线程未退出就 FreeLibrary 会崩溃——这是
+// "p2ds_exit 后游戏卡住然后崩溃" 的根因之一(2026-08-24 用户实测).
+static volatile PVOID g_TestActiveReq = nullptr;
+
 void Fail(const char* msg) {
     snprintf(g_Message, sizeof(g_Message), "%s", msg);
     InterlockedExchange(&g_State, 3);
@@ -118,6 +126,9 @@ unsigned __stdcall TestThread(void* param) {
         return 0;
     }
 
+    // 登记请求句柄供主线程取消(2026-08-24, 与对话请求同款协议)
+    InterlockedExchangePointer(&g_TestActiveReq, hReq);
+
     // Authorization: Bearer <key>(key 为 UTF-8, 转宽字符后加入请求头)
     char headerA[700];
     snprintf(headerA, sizeof(headerA), "Authorization: Bearer %s\r\n", key);
@@ -150,7 +161,11 @@ unsigned __stdcall TestThread(void* param) {
         }
     }
 
-    g_Api.CloseHandleFn(hReq);
+    // 请求句柄统一"取出再关": 若已被主线程 CancelTestRequest 取走, 这里不重复关闭
+    void* mine = InterlockedExchangePointer(&g_TestActiveReq, nullptr);
+    if (mine) {
+        g_Api.CloseHandleFn(mine);
+    }
     g_Api.CloseHandleFn(hConn);
     g_Api.CloseHandleFn(hSession);
     free(key);
@@ -163,7 +178,9 @@ unsigned __stdcall TestThread(void* param) {
 
 // ---- 对话共享状态 ----
 volatile LONG g_ChatState = 0;     // 0=空闲 1=请求中 2=成功 3=失败
-char          g_ChatReply[2048] = {0};
+// 2026-11-14 (v0.5.0): 2048 -> 24576. 2048 字节对中文只有约 680 字, 回答稍长就被劈在
+// 中间(浮层显示半句 + 历史里存半句, 下一轮模型接着半句往下说)
+char          g_ChatReply[24576] = {0};
 HANDLE        g_ChatThread = nullptr;
 
 // 进行中的对话请求句柄(取消用, 2026-08-22): 工作线程创建请求后写入, 关闭前"取出";
@@ -193,28 +210,6 @@ const char* TaskText(const ChatTask* t, int idx) {
     const char* p = t->texts;
     for (int i = 0; i < idx; ++i) p += strlen(p) + 1;
     return p;
-}
-
-// 取搜索用查询: 最后一条 user 消息去掉元数据前缀 "[时间 | level=关卡] ".
-// (2026-08-20 实测教训: 前缀混进搜索词会让搜索搜不准/搜不到; 官方 DeepSeek
-// 搜索好正是因为它用的是纯净问题)
-const char* CleanSearchQuery(ChatTask* task) {
-    int lastUser = -1;
-    for (int i = 0; i < task->msgCount; ++i) {
-        if (task->roles[i] == 'u') lastUser = i;
-    }
-    if (lastUser < 0) return "";
-    const char* q = TaskText(task, lastUser);
-    if (q[0] == '[') {
-        const char* mark = strstr(q, "| level=");
-        const char* close = mark ? strchr(mark, ']') : nullptr;
-        if (close) {
-            const char* q2 = close + 1;
-            if (*q2 == ' ') ++q2;
-            return q2;
-        }
-    }
-    return q;
 }
 
 void ChatFail(const char* msg) {
@@ -297,117 +292,115 @@ size_t ExtractJsonString(const char* p, char* out, size_t cap) {
     return j;
 }
 
-// 从 Responses API 响应里收集 output_text 段(非流式): 逐个找 "output_text" 类型
-// 附近的 "text":"..." 并拼接(引用标注等 annotation 也会带 text, 但首段是正文)
-bool ExtractOutputText(const char* json, char* out, size_t cap) {
-    size_t j = 0;
-    const char* p = json;
-    while ((p = strstr(p, "\"output_text\"")) != nullptr) {
-        const char* t = strstr(p + 13, "\"text\"");
-        if (!t || t > p + 600) { ++p; continue; }
-        t += 6;
-        while (*t == ' ' || *t == ':') ++t;
-        if (*t != '"') { ++p; continue; }
-        ++t;
-        while (*t && *t != '"' && j + 1 < cap) {
-            if (*t == '\\') {
-                ++t;
-                if (!*t) break;
-                char e = *t;
-                if (e == 'n') out[j++] = '\n';
-                else if (e == 'r' || e == 't') out[j++] = ' ';
-                else if (e == 'u') { out[j++] = '?'; if (t[1] && t[2] && t[3] && t[4]) t += 4; }
-                else out[j++] = e;
-                ++t;
-            } else {
-                out[j++] = *t++;
-            }
-        }
-        p = t;
-    }
-    out[j] = 0;
-    return j > 0;
-}
 
-// 搜索结果(来自 Responses API 的 web_search_call)
+// ============================================================================
+// 联网搜索来源收集(2026-11-14, 官方 chat/completions 格式)
+//
+// 官方(guides/web_tools.md): 在 chat/completions 请求里声明
+//     "tools":[{"type":"deepseek_web_search"}]
+// 服务端就会自己联网检索/开网页, 并在同一次响应里回传:
+//     message.server_tool_calls[].calls[].sources[]  {"type":"url","url":..,"title":..,"snippet":..,"site_name":..}
+//     message.annotations[].url_citation            {"url":..,"title":..}
+// 旧实现走 /responses 的 SSE, 只能在拼接好的 JSON 文本里"就近找 url", 常常 0 来源;
+// 这里改成按 "url" 键精确收集(正文里出现的链接不是键, 不会误收).
+// ============================================================================
 struct SearchSource {
     char url[512];
     char title[256];
+    char site[96];
     char snippet[512];
 };
 
-// 在 Responses API 响应里收集搜索结果: url 以 http 开头, 就近(1.5KB 内)取
-// title 与 content/snippet/description, 按 url 去重
-int CollectSearchSources(const char* json, SearchSource* out, int maxSrc) {
+// 来源条数上限 / 对话响应缓冲(联网搜索一次可能回 20 次工具调用 + 摘要, 128 KB 会截断)
+const int kMaxSearchSources = 8;
+const size_t kChatRespCap = 512u * 1024u;
+
+// 在 [p, winEnd) 窗口里取 "key":"值"(key 自带引号); 找不到返回 false
+bool ExtractStringInWindow(const char* p, const char* winEnd, const char* key,
+                           char* out, size_t cap) {
+    out[0] = 0;
+    const char* k = strstr(p, key);
+    if (!k || k >= winEnd) return false;
+    const char* v = k + strlen(key);
+    while (*v == ' ' || *v == ':') ++v;
+    if (*v != '"') return false;
+    return ExtractJsonString(v + 1, out, cap) > 0;
+}
+
+// 从 chat/completions 响应里收集联网搜索来源(按 url 去重, 顺序即服务端返回顺序)
+int CollectChatSources(const char* json, SearchSource* out, int maxSrc) {
+    if (!json || !out || maxSrc <= 0) return 0;
     int n = 0;
     const char* p = json;
-    while (n < maxSrc && p && (p = strstr(p, "\"url\"")) != nullptr) {
+    while (n < maxSrc && (p = strstr(p, "\"url\"")) != nullptr) {
         p += 5;
         while (*p == ' ' || *p == ':') ++p;
         if (*p != '"') { ++p; continue; }
-        ++p;
         char url[512];
-        size_t len = ExtractJsonString(p, url, sizeof(url));
-        if (len == 0 || strncmp(url, "http", 4) != 0) { p += len; continue; }
+        const size_t len = ExtractJsonString(p + 1, url, sizeof(url));
+        if (len == 0 ||
+            (strncmp(url, "http://", 7) != 0 && strncmp(url, "https://", 8) != 0)) {
+            ++p;
+            continue;
+        }
         bool dup = false;
         for (int i = 0; i < n; ++i) {
             if (strcmp(out[i].url, url) == 0) { dup = true; break; }
         }
-        if (dup) { p += len; continue; }
+        if (dup) { p += len + 1; continue; }
         snprintf(out[n].url, sizeof(out[n].url), "%s", url);
         out[n].title[0] = 0;
+        out[n].site[0] = 0;
         out[n].snippet[0] = 0;
-        const char* win = p + len;
-        const char* winEnd = win + 1500;
-        const char* tt = strstr(win, "\"title\"");
-        if (tt && tt < winEnd) {
-            const char* t2 = tt + 7;
-            while (*t2 == ' ' || *t2 == ':') ++t2;
-            if (*t2 == '"') ExtractJsonString(t2 + 1, out[n].title, sizeof(out[n].title));
-        }
-        const char* ss = nullptr;
-        const char* c1 = strstr(win, "\"content\"");
-        const char* c2 = strstr(win, "\"snippet\"");
-        const char* c3 = strstr(win, "\"description\"");
-        if (c1 && c1 < winEnd) ss = c1;
-        if (c2 && c2 < winEnd && (!ss || c2 < ss)) ss = c2;
-        if (c3 && c3 < winEnd && (!ss || c3 < ss)) ss = c3;
-        if (ss) {
-            const char* s2 = ss;
-            while (*s2 && *s2 != ':') ++s2;
-            if (*s2 == ':') ++s2;
-            while (*s2 == ' ') ++s2;
-            if (*s2 == '"') ExtractJsonString(s2 + 1, out[n].snippet, sizeof(out[n].snippet));
+        const char* win = p + len + 1;
+        const char* winEnd = win + 700;   // 一条来源对象通常 200-500 字节
+        ExtractStringInWindow(win, winEnd, "\"title\"", out[n].title, sizeof(out[n].title));
+        if (!ExtractStringInWindow(win, winEnd, "\"site_name\"",
+                                   out[n].site, sizeof(out[n].site))) {
+            ExtractStringInWindow(win, winEnd, "\"snippet\"",
+                                  out[n].snippet, sizeof(out[n].snippet));
         }
         ++n;
         p = win;
     }
-    // 兜底通道: 字段名可能不是 "url"(如 link/source 等), 直接扫任何 http 开头的
-    // 字符串(2026-08-20 实测: 服务端返回 79KB 响应却找不到 "url" 字段, 0 来源)
-    if (n == 0) {
-        p = json;
-        while (n < maxSrc && (p = strstr(p, "\"http")) != nullptr) {
-            const char* s = p + 1;
-            if (strncmp(s, "http://", 7) == 0 || strncmp(s, "https://", 8) == 0) {
-                char url[512];
-                size_t len = ExtractJsonString(s, url, sizeof(url));
-                if (len > 0) {
-                    snprintf(out[n].url, sizeof(out[n].url), "%s", url);
-                    out[n].title[0] = 0;
-                    out[n].snippet[0] = 0;
-                    ++n;
-                }
-                p = s + len;
-            } else {
-                ++p;
-            }
-        }
-    }
     return n;
 }
 
-// 0 来源诊断: 把搜索原始响应写到 p2ds_content\search_debug.txt(控制台只截前
-// 400 字节看不清, 写文件才能看服务端到底回了什么)
+// 把来源附到回复末尾(游戏内显示 + 进历史). 只附前 6 条, 每条两行(标题 / 链接);
+// 朗读会跳过这些行(见 P2dsUI.cpp 的 BuildTtsText 对 http 链接与[来源]行的过滤).
+void AppendSourcesToReply(const SearchSource* srcs, int n, char* reply, size_t cap) {
+    if (!srcs || n <= 0 || !reply || cap < 256) return;
+    const int shown = (n > 6) ? 6 : n;
+    size_t j = strlen(reply);
+    if (j + 200 >= cap) return;
+    j += static_cast<size_t>(snprintf(reply + j, cap - j,
+                                      "\n\n[来源] 联网搜索命中 %d 页, 前 %d 条:\n",
+                                      n, shown));
+    for (int i = 0; i < shown && j + 400 < cap; ++i) {
+        const char* title = srcs[i].title[0] ? srcs[i].title : "(无标题)";
+        if (srcs[i].site[0]) {
+            j += static_cast<size_t>(snprintf(reply + j, cap - j, "%d. %s -- %s\n",
+                                              i + 1, title, srcs[i].site));
+        } else {
+            j += static_cast<size_t>(snprintf(reply + j, cap - j, "%d. %s\n", i + 1, title));
+        }
+        j += static_cast<size_t>(snprintf(reply + j, cap - j, "   %s\n", srcs[i].url));
+    }
+}
+
+// 搜索回复落地后统一处理: 打日志(控制台看全文) + 附到回复末尾
+void ApplySearchSources(const char* resp, char* reply, size_t cap) {
+    SearchSource srcs[kMaxSearchSources];
+    const int n = CollectChatSources(resp, srcs, kMaxSearchSources);
+    ConsoleMsg("P2DS: search sources: %d\n", n);
+    for (int i = 0; i < n; ++i) {
+        ConsoleMsg("  [%d] %s | %s\n", i + 1, srcs[i].url, srcs[i].title);
+    }
+    AppendSourcesToReply(srcs, n, reply, cap);
+}
+
+// 解析失败诊断: 把原始响应写到 DLL 同目录 p2ds_content\search_debug.txt
+// (控制台只截前 400 字节, 看服务端到底回了什么得看文件)
 void DumpSearchDebug(const char* data, size_t len) {
     char exe[MAX_PATH] = {0};
     GetModuleFileNameA(nullptr, exe, MAX_PATH);
@@ -419,28 +412,10 @@ void DumpSearchDebug(const char* data, size_t len) {
     if (f) {
         fwrite(data, 1, len, f);
         fclose(f);
-        ConsoleMsg("P2DS: search raw response saved to %s\n", path);
+        ConsoleMsg("P2DS: raw reply saved to %s\n", path);
     }
 }
 
-// 组装搜索资料注入块(参考 ds-chat 项目: 中文提示 + 带编号来源)
-void BuildSearchBlock(const SearchSource* srcs, int n, char* dst, size_t cap) {
-    size_t j = 0;
-    j += static_cast<size_t>(snprintf(dst + j, cap - j,
-        "以下是实时联网搜索到的资料(带编号):\n"
-        "请优先依据这些资料回答用户的问题, 并在引用处标注来源编号(如 [1][2]); "
-        "若资料不足以回答, 请结合自身知识补充说明。\n"));
-    for (int i = 0; i < n; ++i) {
-        const char* title = srcs[i].title[0] ? srcs[i].title : srcs[i].url;
-        j += static_cast<size_t>(snprintf(dst + j, cap - j, "[%d] %s\n", i + 1, title));
-        if (srcs[i].url[0]) {
-            j += static_cast<size_t>(snprintf(dst + j, cap - j, "    来源: %s\n", srcs[i].url));
-        }
-        if (srcs[i].snippet[0]) {
-            j += static_cast<size_t>(snprintf(dst + j, cap - j, "    摘要: %s\n", srcs[i].snippet));
-        }
-    }
-}
 
 // 在 hConn 上执行一次 POST: 返回 HTTP 状态码(-1 = 网络错误); 响应体 0 结尾写入 outBuf
 int PostJson(void* hConn, const wchar_t* path, const char* key, const char* body,
@@ -515,125 +490,34 @@ int PostJson(void* hConn, const wchar_t* path, const char* key, const char* body
     return static_cast<int>(status);
 }
 
-// 流式(SSE)执行 /responses: 逐行解析 data 载荷拼接进 outBuf(0 结尾).
-// earlyAbort=false 时读到 response.completed/[DONE]/超时为止(搜索+回答单次调用的
-// 完整流); earlyAbort=true 时拿到来源后遇思考/正文事件即中断(旧两步法用, 已弃).
-int PostResponsesSearch(void* hConn, const char* key, const char* body,
-                        bool earlyAbort, char* outBuf, size_t outCap, size_t* outLen) {
-    const wchar_t* accept[] = { L"text/event-stream", nullptr };
-    void* hReq = g_Api.OpenRequest(hConn, L"POST", L"/responses", nullptr, nullptr,
-                                   accept, WINHTTP_FLAG_SECURE);
-    if (!hReq) return -1;
-    InterlockedExchangePointer(&g_ChatActiveReq, hReq);   // 登记句柄(供主线程取消)
-    char headerA[1300];
-    snprintf(headerA, sizeof(headerA),
-             "Content-Type: application/json\r\nAccept: text/event-stream\r\n"
-             "Authorization: Bearer %s\r\n", key);
-    wchar_t header[1300] = {0};
-    MultiByteToWideChar(CP_UTF8, 0, headerA, -1, header, 1300);
-    g_Api.AddRequestHeaders(hReq, header, static_cast<unsigned long>(-1L),
-                            WINHTTP_ADDREQ_FLAG_ADD);
-    size_t bodyLen = strlen(body);
-    if (!g_Api.SendRequest(hReq, nullptr, 0, const_cast<char*>(body),
-                           static_cast<unsigned long>(bodyLen),
-                           static_cast<unsigned long>(bodyLen), nullptr)) {
-        ChatReqDone(hReq);
-        return -1;
-    }
-    if (!g_Api.ReceiveResponse(hReq, nullptr)) {
-        ChatReqDone(hReq);
-        return -1;
-    }
-    unsigned long status = 0;
-    unsigned long size = sizeof(status);
-    unsigned long index = 0;
-    g_Api.QueryHeaders(hReq, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
-                       WINHTTP_HEADER_NAME_BY_INDEX, &status, &size, &index);
 
-    // 流式读: 逐行解析 SSE; data 载荷直接拼进 outBuf.
-    // 零数据宽限同 PostJson: 首字节前最多 1 秒, 收到数据后 200ms 即视为结束
-    size_t respLen = 0;
-    char line[4096];
-    size_t lineLen = 0;
-    bool stop = false;
-    bool sawSources = false;
-    unsigned long zeroWaits = 0;
-    unsigned long maxZeroWait = 20;
-    for (;;) {
-        unsigned long avail = 0;
-        if (!g_Api.QueryDataAvailable(hReq, &avail)) break;
-        if (avail == 0) {
-            if (stop) break;
-            if (++zeroWaits > maxZeroWait) break;
-            Sleep(50);
-            continue;
-        }
-        zeroWaits = 0;
-        maxZeroWait = 4;
-        char chunk[4096];
-        unsigned long want = (avail > sizeof(chunk)) ? sizeof(chunk) : avail;
-        unsigned long read = 0;
-        if (!g_Api.ReadData(hReq, chunk, want, &read)) break;
-        if (read == 0) break;
-        for (unsigned long i = 0; i < read && !stop; ++i) {
-            char c = chunk[i];
-            if (c == '\n') {
-                line[lineLen] = 0;
-                lineLen = 0;
-                const char* d = line;
-                if (strncmp(d, "data: ", 6) == 0) d += 6;
-                else if (strncmp(d, "data:", 5) == 0) d += 5;
-                else continue;
-                if (strcmp(d, "[DONE]") == 0) { stop = true; continue; }
-                // 拼接载荷(不加分隔符, strstr 跨对象扫描无碍)
-                size_t dl = strlen(d);
-                if (dl > 0 && respLen + dl + 1 < outCap) {
-                    memcpy(outBuf + respLen, d, dl);
-                    respLen += dl;
-                }
-                if (earlyAbort && !sawSources) {
-                    SearchSource tmp[1];
-                    sawSources = (CollectSearchSources(outBuf, tmp, 1) > 0);
-                }
-                if (earlyAbort && sawSources &&
-                    (strstr(d, "reasoning") || strstr(d, "output_text"))) {
-                    stop = true;
-                }
-                if (strstr(d, "response.completed")) {
-                    stop = true;
-                }
-            } else if (lineLen + 1 < sizeof(line)) {
-                line[lineLen++] = c;
-            }
-        }
-    }
-    outBuf[respLen] = 0;
-    if (outLen) *outLen = respLen;
-    ChatReqDone(hReq);
-    return static_cast<int>(status);
-}
-
-// 构建 chat/completions 请求体(思考显式 enabled/disabled; 不再带 enable_search——
-// 搜索走 Responses API). extraForLastUser 非空时拼在最后一条 user 消息内容后.
-char* BuildChatBody(ChatTask* task, const char* extraForLastUser) {
+// 构建 chat/completions 请求体.
+//   extraForLastUser  非空时拼在最后一条 user 消息内容后
+//   withSearch        true = 声明官方服务端联网工具 deepseek_web_search(2026-11-14)
+// 官方(guides/web_tools.md): 声明该工具后 temperature/top_p/seed 等采样参数会被服务端
+// 忽略, 所以搜索时不发 temperature; max_tokens 照常生效(限制的是每一步的输出长度).
+char* BuildChatBody(ChatTask* task, const char* extraForLastUser, bool withSearch) {
     size_t bodyNeed = 256;
     for (int i = 0; i < task->msgCount; ++i) {
         bodyNeed += 32 + strlen(TaskText(task, i)) * 2;
     }
     if (extraForLastUser) bodyNeed += strlen(extraForLastUser) * 2 + 64;
+    if (withSearch) bodyNeed += 128;   // 联网工具声明(tools 数组)
+
     char* body = static_cast<char*>(malloc(bodyNeed));
     if (!body) return nullptr;
-    char esc[32768];
+    char esc[65536];   // 2026-08-29: 32768 不够——autoplay 提示词 41256 字节, 转义缓冲截断会劈开 UTF-8(HTTP 400)
     size_t off = 0;
     off += static_cast<size_t>(snprintf(body + off, bodyNeed - off,
                                         "{\"model\":\"%s\"", task->model));
     off += static_cast<size_t>(snprintf(body + off, bodyNeed - off,
                                         ",\"thinking\":{\"type\":\"%s\"}",
                                         task->thinking ? "enabled" : "disabled"));
-    // 显式温度 0.7: 服务端默认 1.0 时模型易陷入重复输出循环(同一回答连说 3 遍,
-    // 2026-08-20 实测; 参考 ds-chat 用 0.6)
-    off += static_cast<size_t>(snprintf(body + off, bodyNeed - off,
-                                        ",\"temperature\":0.7"));
+    if (!withSearch) {
+        // 显式温度 0.7: 服务端默认 1.0 时模型易陷入重复输出循环(同一回答连说 3 遍,
+        // 2026-08-20 实测; 参考 ds-chat 用 0.6). 声明联网工具后该参数被服务端忽略
+        off += static_cast<size_t>(snprintf(body + off, bodyNeed - off, ",\"temperature\":0.7"));
+    }
     off += static_cast<size_t>(snprintf(body + off, bodyNeed - off, ",\"messages\":["));
     int lastUser = -1;
     for (int i = 0; i < task->msgCount; ++i) {
@@ -660,65 +544,24 @@ char* BuildChatBody(ChatTask* task, const char* extraForLastUser) {
                                             "%s{\"role\":\"%s\",\"content\":\"%s\"}",
                                             i ? "," : "", role, esc));
     }
-    off += static_cast<size_t>(snprintf(body + off, bodyNeed - off,
-                                        "],\"stream\":false,\"max_tokens\":2048}"));
-    return body;
-}
-
-// 构建 responses 请求体(原生 web_search 工具; queryOnly = 只发最后一条 user 消息,
-// 用于"只抓来源不生成回答"的搜索阶段; streaming = 流式 SSE)
-char* BuildResponsesBody(ChatTask* task, bool includeThinking, int maxTokens,
-                         bool queryOnly, bool streaming) {
-    int lastUser = -1;
-    for (int i = 0; i < task->msgCount; ++i) {
-        if (task->roles[i] == 'u') lastUser = i;
-    }
-    size_t bodyNeed = 256;
-    if (queryOnly) {
-        if (lastUser >= 0) bodyNeed += 32 + strlen(TaskText(task, lastUser)) * 2;
-    } else {
-        for (int i = 0; i < task->msgCount; ++i) {
-            bodyNeed += 32 + strlen(TaskText(task, i)) * 2;
-        }
-    }
-    char* body = static_cast<char*>(malloc(bodyNeed));
-    if (!body) return nullptr;
-    char esc[32768];
-    size_t off = 0;
-    off += static_cast<size_t>(snprintf(body + off, bodyNeed - off,
-                                        "{\"model\":\"%s\",\"input\":[", task->model));
-    if (queryOnly) {
-        if (lastUser >= 0) {
-            // 搜索词必须纯净: 去掉 "[时间 | level=关卡] " 元数据前缀
-            JsonEscapeInto(CleanSearchQuery(task), esc, sizeof(esc));
-            off += static_cast<size_t>(snprintf(body + off, bodyNeed - off,
-                                                "{\"role\":\"user\",\"content\":\"%s\"}", esc));
-        }
-    } else {
-        for (int i = 0; i < task->msgCount; ++i) {
-            const char* role = (task->roles[i] == 'a') ? "assistant"
-                             : (task->roles[i] == 's') ? "system" : "user";
-            JsonEscapeInto(TaskText(task, i), esc, sizeof(esc));
-            off += static_cast<size_t>(snprintf(body + off, bodyNeed - off,
-                                                "%s{\"role\":\"%s\",\"content\":\"%s\"}",
-                                                i ? "," : "", role, esc));
-        }
-    }
-    off += static_cast<size_t>(snprintf(body + off, bodyNeed - off,
-                                        "],\"stream\":%s,\"tools\":[{\"type\":\"web_search\"}]",
-                                        streaming ? "true" : "false"));
-    // 显式温度 0.7(同上, 防重复输出循环)
-    off += static_cast<size_t>(snprintf(body + off, bodyNeed - off,
-                                        ",\"temperature\":0.7"));
-    if (includeThinking) {
+    if (withSearch) {
+        // 2026-11-14: 官方联网工具. 开思考时官方做"深度思考搜索"(模型会多轮检索/开网页);
+        // 同时声明 deepseek_read_url: 玩家把链接打在聊天框里时, 服务端会抓那一页的正文
+        // 再作答(官方只认最后一条用户消息里的链接; 别处链接要插件自己抓, 见 StartFetchRequest).
+        // 关思考时是普通联网搜索(由模型自己决定搜不搜, 回答带 url_citation 引用).
+        // 注意: 这一支自己把 messages 数组收尾(那个 ']'), 所以下面的公共尾部必须按
+        // withSearch 分支拼接 —— 否则会多出一个 ']'(2026-11-14 真实事故: 开搜索必 400,
+        // "Failed to parse the request body as JSON: expected , or } at column 36778").
         off += static_cast<size_t>(snprintf(body + off, bodyNeed - off,
-                                            ",\"thinking\":{\"type\":\"enabled\"}"));
+                                            "],\"tools\":[{\"type\":\"deepseek_web_search\"},{\"type\":\"deepseek_read_url\"}]"));
     }
+    // 2026-11-14 (v0.5.0): max_tokens 2048 -> 4096, 与 g_ChatReply 24576 配套.
+    // messages 的收尾 ']' 只在非搜索分支里拼(搜索分支已在上面自己收尾)
     off += static_cast<size_t>(snprintf(body + off, bodyNeed - off,
-                                        ",\"max_tokens\":%d}", maxTokens));
+                                        withSearch ? ",\"stream\":false,\"max_tokens\":4096}"
+                                                   : "],\"stream\":false,\"max_tokens\":4096}"));
     return body;
 }
-
 // HTTP 状态码 -> 失败文案
 void ChatFailHttp(int status) {
     if (status == 401) {
@@ -803,25 +646,176 @@ void CollapseRepeatedParagraphs(char* s) {
     *dst = 0;
 }
 
+// 取 JSON 数字字段(找不到/不是数字返回 fallback). 只认紧跟在冒号后的十进制数,
+// 够解析 usage 里的整数字段(负数/小数/字符串一律当找不到)
+long JsonIntAfter(const char* from, const char* field, long fallback) {
+    const char* p = strstr(from, field);
+    if (!p) return fallback;
+    p += strlen(field);
+    while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') ++p;
+    if (*p != ':') return fallback;
+    ++p;
+    while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') ++p;
+    if (*p < '0' || *p > '9') return fallback;
+    return strtol(p, nullptr, 10);
+}
+
+// 打印本轮 token 用量与**前缀缓存命中率**(2026-11-14, v0.5.0).
+// 为什么值得打: 系统提示词有 30KB+, 命中缓存时按 1/10 计价; 命中率突然掉到 0
+// 通常意味着提示词头部每轮都在变(时间戳/关卡串插进了 system 段), 症状是账单变贵
+// 而回答质量无变化——只看回答永远发现不了
+void LogUsage(const char* resp) {
+    const char* u = strstr(resp, "\"usage\"");
+    if (!u) return;
+    const long in   = JsonIntAfter(u, "\"prompt_tokens\"", -1);
+    const long out  = JsonIntAfter(u, "\"completion_tokens\"", -1);
+    const long hit  = JsonIntAfter(u, "\"prompt_cache_hit_tokens\"", -1);
+    const long miss = JsonIntAfter(u, "\"prompt_cache_miss_tokens\"", -1);
+    if (in < 0 && out < 0 && hit < 0 && miss < 0) return;
+    if (hit >= 0 || miss >= 0) {
+        const long tot = (hit > 0 ? hit : 0) + (miss > 0 ? miss : 0);
+        ConsoleMsg("P2DS: usage: in=%ld out=%ld cache hit=%ld miss=%ld (%ld%% hit)\n",
+                   in, out, hit, miss, tot > 0 ? ((hit > 0 ? hit : 0) * 100 / tot) : 0);
+    } else {
+        ConsoleMsg("P2DS: usage: in=%ld out=%ld\n", in, out);
+    }
+    // 联网工具另计费(5 元/1000 次成功请求), usage.server_tool_use 里是本次调用次数,
+    // 出现时追加一行, 方便核对账单(搜索结果为空的那次不收费)
+    const long tSearch = JsonIntAfter(u, "\"tool_search\"", 0);
+    const long tFetch  = JsonIntAfter(u, "\"tool_fetch\"", 0);
+    const long tImage  = JsonIntAfter(u, "\"tool_image_search\"", 0);
+    if (tSearch > 0 || tFetch > 0 || tImage > 0) {
+        ConsoleMsg("P2DS: search usage: search=%ld fetch=%ld image=%ld\n",
+                   tSearch, tFetch, tImage);
+    }
+}
+
+// ---- 回复净化: 剥掉模型泄漏的工具调用标记(2026-11-14, v0.5.0 第四十七轮) ----
+// 症状: 偶发整条回复只有一段 DSML 工具调用标记(实测 deepseek-flash, chat/completions 路线),
+//       形如 "<" + 两个全角竖线 + DSML + 两个全角竖线 + " calls>" ... 收尾; 分隔符是全角竖线
+//       U+FF5C(也可能半角 '|'). 这些字节会显示在对话框里、写进历史, 还会被 TTS 一句句念出来
+//       -- 等于这一轮回答是空的.
+// 原因: 模型在别的 harness 里见过 bash/文件工具, 而这条路线的请求并没有声明任何工具,
+//       它就自己"想象"出调用并原样输出; 只能在客户端拦.
+// 做法: 起点 = '<' + 若干竖线(半角或全角)+ "DSML"(可带前导 '/'), 一直吞到配对的
+//       "</...DSML... calls>" 结束标记之后; 找不到结束标记就吞到串尾.
+const char* const kMarkupOnlyReply =
+    "(这一轮只收到了工具调用标记, 没有回答内容 -- 已经拦下来了, 请再说一次或换个问法)";
+
+// 竖线分隔符长度: 半角 '|' 占 1 字节, 全角竖线(U+FF5C) 占 3 字节(EF BD 9C)
+int DsmlSepLen(const char* p) {
+    if (p[0] == '|') return 1;
+    if (static_cast<unsigned char>(p[0]) == 0xEF &&
+        static_cast<unsigned char>(p[1]) == 0xBD &&
+        static_cast<unsigned char>(p[2]) == 0x9C) return 3;
+    return 0;
+}
+
+bool NoCaseStartsWith(const char* p, const char* lit) {
+    for (; *lit; ++p, ++lit) {
+        if (!*p) return false;
+        char a = *p;
+        if (a >= 'a' && a <= 'z') a = static_cast<char>(a - 'a' + 'A');
+        if (a != *lit) return false;
+    }
+    return true;
+}
+
+// p 指向 '<': 判断是不是 "<[/]竖线+DSML" 形式的标记起点
+bool IsDsmlMarkAt(const char* p) {
+    if (p[0] != '<') return false;
+    const char* q = p + 1;
+    if (*q == '/') ++q;
+    int seps = 0;
+    for (int l = DsmlSepLen(q); l > 0; l = DsmlSepLen(q)) {
+        q += l;
+        ++seps;
+    }
+    return seps > 0 && NoCaseStartsWith(q, "DSML");
+}
+
+// s[start] 是 '<': 量出整块标记结束后的下标
+size_t DsmlBlockEnd(const char* s, size_t start) {
+    const size_t len = strlen(s);
+    for (size_t i = start + 1; i + 1 < len; ++i) {
+        if (s[i] != '<' || s[i + 1] != '/') continue;
+        if (!IsDsmlMarkAt(s + i)) continue;
+        const char* q = s + i + 2;                      // 跳过 "</"
+        for (int l = DsmlSepLen(q); l > 0; l = DsmlSepLen(q)) q += l;
+        q += 4;                                         // 跳过 "DSML"
+        for (int l = DsmlSepLen(q); l > 0; l = DsmlSepLen(q)) q += l;
+        while (*q == ' ') ++q;
+        if (!NoCaseStartsWith(q, "calls")) continue;    // 不是收尾标记, 继续找
+        while (*q && *q != '>') ++q;
+        return (*q == '>') ? static_cast<size_t>(q - s) + 1 : static_cast<size_t>(q - s);
+    }
+    return len;                                         // 没有收尾标记: 吞到串尾
+}
+
+// 去掉首尾空白(就地)
+void TrimBlankEdges(char* s) {
+    const size_t len = strlen(s);
+    size_t b = 0;
+    while (b < len && (s[b] == ' ' || s[b] == '\t' || s[b] == '\r' || s[b] == '\n')) ++b;
+    size_t e = len;
+    while (e > b && (s[e - 1] == ' ' || s[e - 1] == '\t' || s[e - 1] == '\r' ||
+                     s[e - 1] == '\n')) --e;
+    if (b > 0) memmove(s, s + b, e - b);
+    s[e - b] = 0;
+}
+
+// 返回值: 0 = 干净(没动) / 1 = 剥掉了标记但还有正文 / 2 = 整条回复只有标记(已换成兜底文案)
+int SanitizeReplyText(char* s, size_t cap) {
+    size_t r = 0;
+    size_t w = 0;
+    size_t removed = 0;
+    while (s[r]) {
+        if (s[r] == '<' && IsDsmlMarkAt(s + r)) {
+            const size_t e = DsmlBlockEnd(s, r);
+            removed += e - r;
+            r = e;
+            continue;
+        }
+        s[w++] = s[r++];
+    }
+    s[w] = 0;
+    if (removed == 0) return 0;
+    TrimBlankEdges(s);
+    ConsoleMsg("P2DS: WARNING: stripped %d bytes of tool-call markup from reply\n",
+               static_cast<int>(removed));
+    if (s[0]) return 1;
+    snprintf(s, cap, "%s", kMarkupOnlyReply);
+    ConsoleMsg("P2DS: WARNING: reply contained tool-call markup only - no answer text\n");
+    return 2;
+}
+
 // 从 chat/completions 响应提取回复(content 优先, 空则回退 reasoning_content);
 // 失败打印原始响应开头便于定位
-bool ParseChatReply(const char* resp, size_t respLen) {
+// 返回值: 0 = 解析失败 / 1 = 正常 / 2 = 整条回复只有工具调用标记(正文已换成兜底文案, 调用方可重发一次)
+int ParseChatReply(const char* resp, size_t respLen, bool search) {
+    LogUsage(resp);   // v0.5.0: 每轮打印 token 用量与缓存命中率
     bool got = ExtractField(resp, "content", g_ChatReply, sizeof(g_ChatReply))
                && g_ChatReply[0];
     if (got) {
         TruncateInvalidUtf8(g_ChatReply);
         CollapseWholeRepeat(g_ChatReply);
         CollapseRepeatedParagraphs(g_ChatReply);
+        // 整条回复只有工具调用标记时, 这里把正文换成可读兜底文案并返回 2(调用方重发一次)
+        const int markupOnly = SanitizeReplyText(g_ChatReply, sizeof(g_ChatReply));
         // 思考开关诊断: 服务端若真的返回了思考内容, 说明思考没有被关掉;
         // 没有 reasoning_content 则思考确实关闭, 用户感知的"停顿"只是普通延迟
         char reas[1024];
         if (ExtractField(resp, "reasoning_content", reas, sizeof(reas)) && reas[0]) {
             ConsoleMsg("P2DS: reply has reasoning_content (%d chars) - server still thinks!\n",
                        static_cast<int>(strlen(reas)));
-        } else {
-            ConsoleMsg("P2DS: reply has no reasoning_content (thinking really off)\n");
         }
-        return true;
+        // (2026-08-29: "no reasoning_content (thinking really off)" 成功路径不再打——
+        // thinking=0 时每轮一条纯噪音; 只有"关不掉"才打, 见上)
+        // 联网搜索: 来源从 server_tool_calls[] / annotations[] 取, 附在回答末尾
+        if (search && markupOnly != 2) {
+            ApplySearchSources(resp, g_ChatReply, sizeof(g_ChatReply));
+        }
+        return (markupOnly == 2) ? 2 : 1;
     }
     got = ExtractField(resp, "reasoning_content", g_ChatReply,
                        sizeof(g_ChatReply)) && g_ChatReply[0];
@@ -829,8 +823,12 @@ bool ParseChatReply(const char* resp, size_t respLen) {
         TruncateInvalidUtf8(g_ChatReply);
         CollapseWholeRepeat(g_ChatReply);
         CollapseRepeatedParagraphs(g_ChatReply);
+        SanitizeReplyText(g_ChatReply, sizeof(g_ChatReply));
         ConsoleMsg("P2DS: WARNING: content empty, using reasoning_content as reply\n");
-        return true;
+        if (search) {
+            ApplySearchSources(resp, g_ChatReply, sizeof(g_ChatReply));
+        }
+        return 1;
     }
     char preview[512];
     size_t pl = (respLen < 400) ? respLen : 400;
@@ -842,7 +840,7 @@ bool ParseChatReply(const char* resp, size_t respLen) {
     }
     ConsoleMsg("P2DS: WARNING: unparsable chat reply (%d bytes): %s\n",
                static_cast<int>(respLen), preview);
-    return false;
+    return 0;
 }
 
 // 去掉轻量 Markdown 标记(游戏内纯文本渲染, **/##/表格竖线等会原样显示很丑):
@@ -900,69 +898,71 @@ unsigned __stdcall ChatThread(void* param) {
         return 0;
     }
 
-    // 两条路线(2026-08-20 终局, 参考 ds-chat 并实测修正):
-    //   搜索开 -> 单次 /responses 流式调用(web_search 工具 + thinking 显式 enabled/disabled),
-    //             直接采用它的回答. 实测该 API 不把搜索来源返回给客户端(result 字段/
-    //             链接/标注全无, 结果只喂给模型内部)——"抓来源注入"的两步法行不通,
-    //             强行两步只会让第二次调用凭空瞎答(错误信息).
-    //   搜索关 -> /chat/completions + thinking enabled/disabled.
+    // 单条路线(2026-11-14, v0.5.0): 联网搜索不再单独走 Responses API.
+    // 官方(guides/web_tools.md)允许在 chat/completions 请求里声明
+    //     "tools":[{"type":"deepseek_web_search"}]
+    // 于是搜索与普通对话共用 BuildChatBody / PostJson / ParseChatReply 一套流水线;
+    // 真正读过的网页从 server_tool_calls[].calls[].sources[] 与 annotations[] 里精确取
+    // (旧实现走 /responses 的 SSE, 只能在拼接好的文本里就近找 url, 常常 0 来源, 已删).
+    // 思考开关仍是 thinking.type: 开思考 = 官方"深度思考搜索"(模型会多轮检索/开网页),
+    // 关思考 = 普通联网搜索(模型自己决定搜不搜, 回答里带 url_citation 引用).
     ConsoleMsg("P2DS: request model=%s thinking=%d search=%d msgs=%d\n",
                task->model, task->thinking ? 1 : 0, task->search ? 1 : 0, task->msgCount);
+    if (task->search) {
+        ConsoleMsg("P2DS: search on - tools:[deepseek_web_search, deepseek_read_url]%s\n",
+                   task->thinking ? " + thinking (deep search)" : "");
+    }
     unsigned long tStart = GetTickCount();
-    char resp[131072];
+    // 响应缓冲放堆上: 联网搜索一次可能回 20 次工具调用 + 摘要, 128 KB 栈缓冲会把 JSON 截断
+    char* resp = static_cast<char*>(malloc(kChatRespCap));
     size_t respLen = 0;
     int status = 0;
-
-    if (task->search) {
-        ConsoleMsg("P2DS: search query: %.200s\n", CleanSearchQuery(task));
-        char* body = BuildResponsesBody(task, task->thinking, 2048, false, true);
-        if (!body) {
-            ChatFail("Out of memory building responses request");
-            goto done;
-        }
-        status = PostResponsesSearch(hConn, task->key, body, false, resp, sizeof(resp), &respLen);
-        free(body);
-        if (status == 200) {
-            if (ExtractOutputText(resp, g_ChatReply, sizeof(g_ChatReply)) && g_ChatReply[0]) {
-                TruncateInvalidUtf8(g_ChatReply);
-                CollapseWholeRepeat(g_ChatReply);
-                CollapseRepeatedParagraphs(g_ChatReply);
-                if (!task->thinking && strstr(resp, "reasoning_text.delta")) {
-                    ConsoleMsg("P2DS: responses still reasoned (thinking=disabled ignored by server)\n");
-                }
-                StripMarkdownLight(g_ChatReply);
-                InterlockedExchange(&g_ChatState, 2);
-            } else {
-                DumpSearchDebug(resp, respLen);
-                ConsoleMsg("P2DS: WARNING: empty responses reply (%d bytes)\n",
-                           static_cast<int>(respLen));
-                ChatFail("Empty or unparsable reply");
-            }
-        } else {
-            ChatFailHttp(status);
-        }
-    } else {
-        char* body = BuildChatBody(task, nullptr);
+    if (!resp) {
+        ChatFail("Out of memory allocating response buffer");
+        goto done;
+    }
+    {
+        char* body = BuildChatBody(task, nullptr, task->search);
         if (!body) {
             ChatFail("Out of memory building chat request");
             goto done;
         }
-        status = PostJson(hConn, L"/chat/completions", task->key, body, resp, sizeof(resp), &respLen);
+        status = PostJson(hConn, L"/chat/completions", task->key, body, resp, kChatRespCap, &respLen);
         free(body);
+        // 2026-11-14: 整条回复只有工具调用标记(DSML)时重发一次(仅一次), 多半就正常了
+        int parsed = (status == 200) ? ParseChatReply(resp, respLen, task->search) : 0;
+        if (status == 200 && parsed == 2) {
+            ConsoleMsg("P2DS: reply was tool-call markup only - retrying once\n");
+            body = BuildChatBody(task, nullptr, task->search);
+            if (body) {
+                status = PostJson(hConn, L"/chat/completions", task->key, body, resp, kChatRespCap, &respLen);
+                free(body);
+                parsed = (status == 200) ? ParseChatReply(resp, respLen, task->search) : 0;
+            }
+        }
         if (status == 200) {
-            if (ParseChatReply(resp, respLen)) {
+            if (parsed != 0) {
                 InterlockedExchange(&g_ChatState, 2);
             } else {
+                // 解析失败: 原始响应落盘(控制台只截前 400 字节, 看不出结构问题)
+                DumpSearchDebug(resp, respLen);
                 ChatFail("Empty or unparsable reply (see console for raw response)");
             }
         } else {
             ChatFailHttp(status);
+            // 2026-08-29: HTTP 错误时打印响应体前 400 字节——服务端错误信息通常就在响应体里
+            if (respLen > 0) {
+                size_t pl = (respLen < 400) ? respLen : 400;
+                ConsoleMsg("P2DS: http %d response preview: %.*s\n",
+                           status, static_cast<int>(pl), resp);
+            }
         }
     }
 
 done:
     ConsoleMsg("P2DS: chat request finished (%lu ms total, state=%d)\n",
                GetTickCount() - tStart, static_cast<int>(g_ChatState));
+    free(resp);
     g_Api.CloseHandleFn(hConn);
     g_Api.CloseHandleFn(hSession);
     free(task->texts);
@@ -972,8 +972,10 @@ done:
 
 
 // ============================================================================
-// 识图请求(2026-08-23, <<SEE:>> 用): 读本地截图 -> base64 -> 视觉模型
-// (deepseek-v4-flash-vision-exp) -> 返回文字描述. 与对话请求完全独立:
+// 识图请求(2026-08-23, <<SEE:>> 用): 读本地截图 -> base64 -> 模型识图 -> 文字描述.
+// 2026-11-14: 不再有独立的视觉模型——官方 deepseek-flash(V4.1) 内置图像理解,
+// 调用方传 P2DS_API_VISION(= deepseek-flash); 旧的 deepseek-v4-flash-vision-exp
+// 已下线(服务端会把该名字按 Flash 承接). 与对话请求完全独立:
 // 独立状态机/线程/取消句柄, 可与对话并行.
 // ============================================================================
 volatile LONG g_VisionState = 0;      // 0=空闲 1=请求中 2=成功 3=失败
@@ -981,7 +983,9 @@ char          g_VisionReply[8192] = {0};
 HANDLE        g_VisionThread = nullptr;
 static volatile PVOID g_VisionActiveReq = nullptr;   // 取消用(与对话同款单关闭者语义)
 
-const size_t kMaxVisionImage = 8 * 1024 * 1024;   // 单张截图上限 8MB(超出拒绝, 防 base64 爆炸)
+// 单张截图上限 8MB(超出拒绝, 防 base64 爆炸; 官方单图上限 32MiB/请求体 48MiB,
+// 现在按内容判断格式, jpeg/png/webp/gif 都行, 见 guides/vision.md)
+const size_t kMaxVisionImage = 8 * 1024 * 1024;
 
 struct VisionTask {
     char key[512];
@@ -1195,8 +1199,281 @@ unsigned __stdcall VisionThread(void* param) {
         snprintf(msg, sizeof(msg), "Vision request failed (HTTP %lu)", status);
         VisionFail(msg);
     }
-    ConsoleMsg("P2DS: vision request finished (HTTP %d, %d bytes)\n",
-               status, static_cast<int>(respLen));
+    if (status != 200) {   // 2026-08-29: 成功路径不再打(每轮一条噪音, vision result received 已够); 失败才打
+        ConsoleMsg("P2DS: vision request finished (HTTP %d, %d bytes)\n",
+                   status, static_cast<int>(respLen));
+    }
+    g_Api.CloseHandleFn(hConn);
+    g_Api.CloseHandleFn(hSession);
+    free(task);
+    return 0;
+}
+
+// ============================================================================
+// 网页抓取(fetch, 2026-11-14): 官方原始 JSON 接口(见 docs/deepseek-api/zh-cn/guides/search.md)
+//   POST https://api.deepseek.com/v1/tools/fetch   {"url":"https://example.com/a"}
+//   -> {"title":"Example article","content":"# Example article\n\nArticle content."}
+// 为什么插件自己抓: 服务端工具 deepseek_read_url 只读"最后一条用户消息里的链接",
+// 而模型本身也不会"打开网页"(它只收到抓回来的那段文本). 想让 AI 读玩家给的网址,
+// 或者读搜索结果里某一页的正文, 只能由插件自己抓成 Markdown 再喂进上下文.
+// 计费: 5 元/1000 次成功请求(失败不计费), 单域名 QPS 25; 抓不到时官方给 404 语义.
+// ============================================================================
+const size_t kMaxFetchBody = 24u * 1024u;   // 正文上限: 再长纯烧 token, 截断并标注
+const size_t kFetchRespCap = 96u * 1024u;   // 响应缓冲(正文被 JSON 转义后会变长)
+
+volatile LONG g_FetchState = 0;                  // 0=空闲 1=请求中 2=成功 3=失败
+char          g_FetchTitle[512] = {0};           // 页面标题(可能为空串)
+char          g_FetchBody[kMaxFetchBody] = {0};  // 正文(Markdown)
+size_t        g_FetchBodyLen = 0;                // g_FetchBody 的有效长度(不含结尾 0)
+char          g_FetchErr[256] = {0};             // 失败原因(一行, 给 AI 和玩家看)
+HANDLE        g_FetchThread = nullptr;
+static volatile PVOID g_FetchActiveReq = nullptr;   // 取消用(与对话同款单关闭者语义)
+
+struct FetchTask {
+    char key[512];
+    char url[8192];
+};
+
+void FetchFail(const char* msg) {
+    snprintf(g_FetchErr, sizeof(g_FetchErr), "%s", msg ? msg : "fetch failed");
+    InterlockedExchange(&g_FetchState, 3);
+}
+
+static void FetchReqDone(void* hReq) {
+    if (InterlockedExchangePointer(&g_FetchActiveReq, nullptr) == hReq) {
+        g_Api.CloseHandleFn(hReq);
+    }
+}
+
+// JSON 字符串解码(比 ExtractField/ExtractJsonString 严格: \uXXXX 转成真正的 UTF-8,
+// 代理对也处理). 官方 fetch 返回的 content 里 \n / \t / \" 与中文原文混在一起,
+// 照抄转义序列等于把反斜杠念给模型(2026-11-14 与 P2dsAsr.cpp 的乱码同源: 不能逐字节
+// 当成 Unicode 码点处理).
+size_t DecodeJsonString(const char* p, char* out, size_t cap) {
+    size_t j = 0;
+    while (*p && *p != '"' && j + 1 < cap) {
+        if (*p != '\\') { out[j++] = *p++; continue; }
+        ++p;
+        if (!*p) break;
+        const char e = *p;
+        if (e == 'n') { out[j++] = '\n'; ++p; }
+        else if (e == 'r') { out[j++] = '\r'; ++p; }
+        else if (e == 't') { out[j++] = '\t'; ++p; }
+        else if (e == 'b' || e == 'f') { ++p; }          // 退格/换页: 直接丢掉
+        else if (e == 'u' && p[1] && p[2] && p[3] && p[4]) {
+            unsigned cp = 0;
+            for (int k = 1; k <= 4; ++k) {
+                const char h = p[k];
+                cp <<= 4;
+                if (h >= '0' && h <= '9') cp |= static_cast<unsigned>(h - '0');
+                else if (h >= 'a' && h <= 'f') cp |= static_cast<unsigned>(h - 'a' + 10);
+                else if (h >= 'A' && h <= 'F') cp |= static_cast<unsigned>(h - 'A' + 10);
+            }
+            p += 5;
+            if (cp >= 0xD800 && cp <= 0xDBFF && p[0] == '\\' && p[1] == 'u' &&
+                p[2] && p[3] && p[4] && p[5]) {
+                unsigned lo = 0;
+                for (int k = 2; k <= 5; ++k) {
+                    const char h = p[k];
+                    lo <<= 4;
+                    if (h >= '0' && h <= '9') lo |= static_cast<unsigned>(h - '0');
+                    else if (h >= 'a' && h <= 'f') lo |= static_cast<unsigned>(h - 'a' + 10);
+                    else if (h >= 'A' && h <= 'F') lo |= static_cast<unsigned>(h - 'A' + 10);
+                }
+                if (lo >= 0xDC00 && lo <= 0xDFFF) {
+                    cp = 0x10000u + ((cp - 0xD800u) << 10) + (lo - 0xDC00u);
+                    p += 6;
+                }
+            }
+            if (cp < 0x80) {
+                if (j + 1 < cap) out[j++] = static_cast<char>(cp);
+            } else if (cp < 0x800) {
+                if (j + 2 < cap) {
+                    out[j++] = static_cast<char>(0xC0 | (cp >> 6));
+                    out[j++] = static_cast<char>(0x80 | (cp & 0x3F));
+                }
+            } else if (cp < 0x10000) {
+                if (j + 3 < cap) {
+                    out[j++] = static_cast<char>(0xE0 | (cp >> 12));
+                    out[j++] = static_cast<char>(0x80 | ((cp >> 6) & 0x3F));
+                    out[j++] = static_cast<char>(0x80 | (cp & 0x3F));
+                }
+            } else if (j + 4 < cap) {
+                out[j++] = static_cast<char>(0xF0 | (cp >> 18));
+                out[j++] = static_cast<char>(0x80 | ((cp >> 12) & 0x3F));
+                out[j++] = static_cast<char>(0x80 | ((cp >> 6) & 0x3F));
+                out[j++] = static_cast<char>(0x80 | (cp & 0x3F));
+            }
+        } else { out[j++] = e; ++p; }        // \" \\ \/ 等
+    }
+    out[j] = 0;
+    return j;
+}
+
+// 取顶层 "title" / "content" 字符串值(允许为空串; 找不到返回 false)
+bool FetchExtractField(const char* json, const char* field, char* out, size_t cap) {
+    char key[32];
+    snprintf(key, sizeof(key), "\"%s\"", field);
+    const char* p = strstr(json, key);
+    while (p) {
+        const char* v = p + strlen(key);
+        while (*v == ' ' || *v == ':' || *v == '\t' || *v == '\n' || *v == '\r') ++v;
+        if (*v == '"') {
+            DecodeJsonString(v + 1, out, cap);
+            return true;
+        }
+        p = strstr(p + strlen(key), key);
+    }
+    if (cap) out[0] = 0;
+    return false;
+}
+
+// POST /v1/tools/fetch(独立取消句柄; 响应可能几十 KB, 不能走对话那条共享句柄的 PostJson)
+int FetchPost(void* hConn, const char* key, const char* body,
+              char* outBuf, size_t outCap, size_t* outLen) {
+    const wchar_t* accept[] = { L"application/json", nullptr };
+    void* hReq = g_Api.OpenRequest(hConn, L"POST", L"/v1/tools/fetch", nullptr, nullptr,
+                                   accept, WINHTTP_FLAG_SECURE);
+    if (!hReq) return -1;
+    InterlockedExchangePointer(&g_FetchActiveReq, hReq);   // 登记句柄(供主线程取消)
+    char headerA[1300];
+    snprintf(headerA, sizeof(headerA),
+             "Content-Type: application/json\r\nAuthorization: Bearer %s\r\n", key);
+    wchar_t header[1300] = {0};
+    MultiByteToWideChar(CP_UTF8, 0, headerA, -1, header, 1300);
+    g_Api.AddRequestHeaders(hReq, header, static_cast<unsigned long>(-1L),
+                            WINHTTP_ADDREQ_FLAG_ADD);
+    size_t bodyLen = strlen(body);
+    int sendOk = g_Api.SendRequest(hReq, nullptr, 0, const_cast<char*>(body),
+                                   static_cast<unsigned long>(bodyLen),
+                                   static_cast<unsigned long>(bodyLen), nullptr);
+    if (!sendOk) { FetchReqDone(hReq); return -1; }
+    if (!g_Api.ReceiveResponse(hReq, nullptr)) { FetchReqDone(hReq); return -1; }
+    unsigned long status = 0, size = sizeof(status), index = 0;
+    g_Api.QueryHeaders(hReq, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+                       WINHTTP_HEADER_NAME_BY_INDEX, &status, &size, &index);
+    // 读响应体: 首字节前最多等 1 秒(抓网页比对话快得多), 收到数据后遇零数据再等 2 秒
+    size_t respLen = 0;
+    unsigned long zeroWaits = 0, maxZeroWait = 20;
+    for (;;) {
+        unsigned long avail = 0;
+        if (!g_Api.QueryDataAvailable(hReq, &avail)) break;
+        if (avail == 0) {
+            if (++zeroWaits > maxZeroWait) break;
+            Sleep(50);
+            continue;
+        }
+        zeroWaits = 0;
+        maxZeroWait = 40;
+        unsigned long chunk = (avail > outCap - respLen - 1)
+                              ? static_cast<unsigned long>(outCap - respLen - 1) : avail;
+        if (chunk == 0) break;
+        unsigned long read = 0;
+        if (!g_Api.ReadData(hReq, outBuf + respLen, chunk, &read)) break;
+        if (read == 0) break;
+        respLen += read;
+        if (respLen + 1 >= outCap) break;
+    }
+    outBuf[respLen] = 0;
+    if (outLen) *outLen = respLen;
+    FetchReqDone(hReq);
+    return static_cast<int>(status);
+}
+
+unsigned __stdcall FetchThread(void* param) {
+    FetchTask* task = static_cast<FetchTask*>(param);
+    g_FetchTitle[0] = 0;
+    g_FetchBody[0] = 0;
+    g_FetchBodyLen = 0;
+    g_FetchErr[0] = 0;
+    if (!task) { FetchFail("Out of memory for fetch task"); return 0; }
+    if (!LoadWinHttp()) {
+        FetchFail("WinHTTP unavailable (winhttp.dll failed to load)");
+        free(task);
+        return 0;
+    }
+    if (strncmp(task->url, "http://", 7) != 0 && strncmp(task->url, "https://", 8) != 0) {
+        FetchFail("URL must start with http:// or https://");
+        free(task);
+        return 0;
+    }
+    char escUrl[8300];
+    JsonEscapeInto(task->url, escUrl, sizeof(escUrl));
+    const size_t bodyNeed = strlen(escUrl) + 32;
+    char* body = static_cast<char*>(malloc(bodyNeed));
+    if (!body) {
+        FetchFail("Out of memory building fetch request");
+        free(task);
+        return 0;
+    }
+    snprintf(body, bodyNeed, "{\"url\":\"%s\"}", escUrl);
+
+    void* hSession = g_Api.Open(L"P2DS/1.0", 0, nullptr, nullptr, 0);
+    if (!hSession) {
+        FetchFail("Failed to init HTTP session");
+        free(body);
+        free(task);
+        return 0;
+    }
+    g_Api.SetTimeouts(hSession, 10000, 10000, 15000, 25000);
+    void* hConn = g_Api.Connect(hSession, L"api.deepseek.com", 443, 0);
+    if (!hConn) {
+        FetchFail("Cannot connect to api.deepseek.com");
+        g_Api.CloseHandleFn(hSession);
+        free(body);
+        free(task);
+        return 0;
+    }
+
+    char* resp = static_cast<char*>(malloc(kFetchRespCap));
+    if (!resp) {
+        FetchFail("Out of memory for fetch response");
+        g_Api.CloseHandleFn(hConn);
+        g_Api.CloseHandleFn(hSession);
+        free(body);
+        free(task);
+        return 0;
+    }
+    size_t respLen = 0;
+    const int status = FetchPost(hConn, task->key, body, resp, kFetchRespCap, &respLen);
+    free(body);
+    if (status == 200) {
+        FetchExtractField(resp, "title", g_FetchTitle, sizeof(g_FetchTitle));
+        g_FetchBodyLen = FetchExtractField(resp, "content", g_FetchBody, kMaxFetchBody);
+        if (g_FetchBodyLen > 0) {
+            TruncateInvalidUtf8(g_FetchBody);      // 截断可能劈开 UTF-8, 修尾
+            g_FetchBodyLen = strlen(g_FetchBody);
+        }
+        if (g_FetchBodyLen == 0) {
+            FetchFail("Page has no readable text (empty content)");
+        } else {
+            InterlockedExchange(&g_FetchState, 2);
+            ConsoleMsg("P2DS: fetch ok (%d chars markdown, title=%s)\n",
+                       static_cast<int>(g_FetchBodyLen),
+                       g_FetchTitle[0] ? g_FetchTitle : "(none)");
+        }
+    } else if (status == 401) {
+        FetchFail("Invalid API key (HTTP 401)");
+    } else if (status == 402) {
+        FetchFail("Insufficient balance (HTTP 402)");
+    } else if (status == 403) {
+        FetchFail("Fetch rejected by safety policy (HTTP 403)");
+    } else if (status == 404) {
+        FetchFail("No readable page (blocked / not found / no markdown text, HTTP 404)");
+    } else if (status == 429) {
+        FetchFail("Fetch rate limited (HTTP 429), try again later");
+    } else if (status < 0) {
+        FetchFail("Fetch request failed (network error)");
+    } else {
+        char msg[80];
+        snprintf(msg, sizeof(msg), "Fetch request failed (HTTP %lu)", status);
+        FetchFail(msg);
+    }
+    if (status != 200) {
+        ConsoleMsg("P2DS: fetch failed (HTTP %d, %d bytes): %s)\n", status,
+                   static_cast<int>(respLen), g_FetchErr);
+    }
+    free(resp);
     g_Api.CloseHandleFn(hConn);
     g_Api.CloseHandleFn(hSession);
     free(task);
@@ -1218,7 +1495,7 @@ bool StartVisionRequest(const char* key, const char* model, const char* imagePat
     memset(task, 0, sizeof(VisionTask));
     snprintf(task->key, sizeof(task->key), "%s", key ? key : "");
     snprintf(task->model, sizeof(task->model), "%s",
-             (model && model[0]) ? model : "deepseek-v4-flash-vision-exp");
+             (model && model[0]) ? model : "deepseek-flash");
     snprintf(task->imagePath, sizeof(task->imagePath), "%s", imagePath);
     snprintf(task->prompt, sizeof(task->prompt), "%s",
              (prompt && prompt[0]) ? prompt : "描述这张图片的内容");
@@ -1247,6 +1524,47 @@ const char* GetVisionReply() {
 // 强制取消进行中的识图请求(与 CancelChatRequest 同款: 关请求句柄, 工作线程以失败结束)
 void CancelVisionRequest() {
     void* h = InterlockedExchangePointer(&g_VisionActiveReq, nullptr);
+    if (h && g_Api.CloseHandleFn) {
+        g_Api.CloseHandleFn(h);
+    }
+}
+
+bool StartFetchRequest(const char* key, const char* url) {
+    if (!url || !url[0]) return false;
+    if (InterlockedCompareExchange(&g_FetchState, 1, 0) != 0) return false;   // 已有抓取在跑
+    FetchTask* task = static_cast<FetchTask*>(malloc(sizeof(FetchTask)));
+    if (!task) {
+        InterlockedExchange(&g_FetchState, 0);
+        return false;
+    }
+    memset(task, 0, sizeof(FetchTask));
+    snprintf(task->key, sizeof(task->key), "%s", key ? key : "");
+    snprintf(task->url, sizeof(task->url), "%s", url);
+    g_FetchThread = reinterpret_cast<HANDLE>(
+        _beginthreadex(nullptr, 0, &FetchThread, task, 0, nullptr));
+    if (!g_FetchThread) {
+        free(task);
+        InterlockedExchange(&g_FetchState, 0);
+        return false;
+    }
+    return true;
+}
+
+int PollFetchState() {
+    const int s = static_cast<int>(g_FetchState);
+    if (s == 2 || s == 3) {
+        InterlockedExchange(&g_FetchState, 0);   // 终态读取后自动复位, 允许再次发起
+    }
+    return s;
+}
+
+const char* GetFetchTitle() { return g_FetchTitle; }
+const char* GetFetchBody()  { return g_FetchBody; }
+const char* GetFetchError() { return g_FetchErr; }
+
+// 强制取消抓取请求(与 CancelVisionRequest 同款: 关请求句柄, 工作线程以失败结束)
+void CancelFetchRequest() {
+    void* h = InterlockedExchangePointer(&g_FetchActiveReq, nullptr);
     if (h && g_Api.CloseHandleFn) {
         g_Api.CloseHandleFn(h);
     }
@@ -1295,8 +1613,11 @@ bool StartChatRequest(const char* key, const char* model,
     }
     memset(task, 0, sizeof(ChatTask));
     snprintf(task->key, sizeof(task->key), "%s", key ? key : "");
+    // 兜底模型名必须与当前阵容一致(2026-11-14): 旧名 deepseek-chat 已下线,
+    // 现在默认走 deepseek-flash(V4.1 Flash, 支持图像输入). 调用方(P2dsUI 的
+    // ApiModelName)总传合法名字, 这里只是防御性兜底.
     snprintf(task->model, sizeof(task->model), "%s",
-             (model && model[0]) ? model : "deepseek-chat");
+             (model && model[0]) ? model : "deepseek-flash");
     task->thinking = thinking;
     task->search = search;
 
@@ -1357,13 +1678,73 @@ void CancelChatRequest() {
     }
 }
 
+// 强制取消进行中的连接测试请求(2026-08-24, p2ds_exit 预取消/Shutdown 用).
+// 空闲时(未登记句柄)为无害空操作.
+void CancelTestRequest() {
+    void* h = InterlockedExchangePointer(&g_TestActiveReq, nullptr);
+    if (h && g_Api.CloseHandleFn) {
+        g_Api.CloseHandleFn(h);
+    }
+}
+
+// 等待全部工作线程退出(2026-08-24, p2ds_exit 用): 调用方应先取消全部请求
+// 再等待, 保证 FreeLibrary 时没有任何本模块线程在跑. 每个线程最多等
+// timeoutMs; 超时打 WARNING 并返回 false(此时继续卸载 = 线程访问已卸载代码 = 崩).
+bool WaitAllThreads(DWORD timeoutMs) {
+    bool allOk = true;
+    if (g_Thread) {
+        DWORD w = WaitForSingleObject(g_Thread, timeoutMs);
+        if (w == WAIT_TIMEOUT) {
+            ConsoleMsg("P2DS: WARNING: test thread did not exit in %lu ms\n", timeoutMs);
+            allOk = false;
+        }
+        CloseHandle(g_Thread);
+        g_Thread = nullptr;
+    }
+    if (g_ChatThread) {
+        DWORD w = WaitForSingleObject(g_ChatThread, timeoutMs);
+        if (w == WAIT_TIMEOUT) {
+            ConsoleMsg("P2DS: WARNING: chat thread did not exit in %lu ms\n", timeoutMs);
+            allOk = false;
+        }
+        CloseHandle(g_ChatThread);
+        g_ChatThread = nullptr;
+    }
+    if (g_VisionThread) {
+        DWORD w = WaitForSingleObject(g_VisionThread, timeoutMs);
+        if (w == WAIT_TIMEOUT) {
+            ConsoleMsg("P2DS: WARNING: vision thread did not exit in %lu ms\n", timeoutMs);
+            allOk = false;
+        }
+        CloseHandle(g_VisionThread);
+        g_VisionThread = nullptr;
+    }
+    if (g_FetchThread) {
+        DWORD w = WaitForSingleObject(g_FetchThread, timeoutMs);
+        if (w == WAIT_TIMEOUT) {
+            ConsoleMsg("P2DS: WARNING: fetch thread did not exit in %lu ms\n", timeoutMs);
+            allOk = false;
+        }
+        CloseHandle(g_FetchThread);
+        g_FetchThread = nullptr;
+    }
+    return allOk;
+}
+
 void Shutdown() {
-    // 卸载前先硬停止进行中的对话请求(2026-08-22): 关闭请求句柄使阻塞中的
-    // WinHTTP 调用立即失败返回, 工作线程快速结束——否则 WaitForSingleObject
-    // 可能等不满 30 秒超时, DLL 卸载时线程仍在执行本模块代码会崩溃
+    // 卸载前先硬停止全部进行中的请求(对话 2026-08-22 / 测试 2026-08-24 /
+    // 识图 2026-08-23): 关闭请求句柄使阻塞中的 WinHTTP 调用立即失败返回,
+    // 工作线程快速结束——否则 WaitForSingleObject 会干等甚至超时,
+    // 超时后线程未退出就 FreeLibrary, 线程仍在执行本模块代码 = 崩溃
+    // (p2ds_exit 用户实测"卡住后崩溃"的根因, 2026-08-24).
+    // p2ds_exit 的 CmdExit 已预取消一次, 这里再取消是双保险(幂等).
+    CancelTestRequest();
     CancelChatRequest();
     if (g_Thread) {
-        WaitForSingleObject(g_Thread, 10000);
+        DWORD w = WaitForSingleObject(g_Thread, 3000);   // 测试请求超时短(5s/8s), 取消后应秒退
+        if (w == WAIT_TIMEOUT) {
+            ConsoleMsg("P2DS: WARNING: test thread did not exit in 3s\n");
+        }
         CloseHandle(g_Thread);
         g_Thread = nullptr;
     }
@@ -1371,7 +1752,10 @@ void Shutdown() {
     g_Message[0] = 0;
 
     if (g_ChatThread) {
-        WaitForSingleObject(g_ChatThread, 30000);   // 生成回复可能较慢
+        DWORD w = WaitForSingleObject(g_ChatThread, 30000);   // 生成回复可能较慢
+        if (w == WAIT_TIMEOUT) {
+            ConsoleMsg("P2DS: WARNING: chat thread did not exit in 30s\n");
+        }
         CloseHandle(g_ChatThread);
         g_ChatThread = nullptr;
     }
@@ -1381,12 +1765,31 @@ void Shutdown() {
     // 识图请求线程(2026-08-23): 同样先硬停再等退出
     CancelVisionRequest();
     if (g_VisionThread) {
-        WaitForSingleObject(g_VisionThread, 30000);
+        DWORD w = WaitForSingleObject(g_VisionThread, 30000);
+        if (w == WAIT_TIMEOUT) {
+            ConsoleMsg("P2DS: WARNING: vision thread did not exit in 30s\n");
+        }
         CloseHandle(g_VisionThread);
         g_VisionThread = nullptr;
     }
     InterlockedExchange(&g_VisionState, 0);
     g_VisionReply[0] = 0;
+
+    // 网页抓取线程(2026-11-14): 同样先硬停再等退出(抓网页最长 25 秒, 给它 30 秒)
+    CancelFetchRequest();
+    if (g_FetchThread) {
+        DWORD w = WaitForSingleObject(g_FetchThread, 30000);
+        if (w == WAIT_TIMEOUT) {
+            ConsoleMsg("P2DS: WARNING: fetch thread did not exit in 30s\n");
+        }
+        CloseHandle(g_FetchThread);
+        g_FetchThread = nullptr;
+    }
+    InterlockedExchange(&g_FetchState, 0);
+    g_FetchTitle[0] = 0;
+    g_FetchBody[0] = 0;
+    g_FetchBodyLen = 0;
+    g_FetchErr[0] = 0;
 }
 
 } // namespace p2dsnet

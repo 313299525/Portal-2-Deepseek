@@ -41,7 +41,12 @@ void PrintStatus();
 // 成功时把回复输出到自绘对话浮层. 由插件 GameFrame 回调调用.
 void PollChat();
 
-// 识图(<<SEE:>>)结果轮询: 视觉模型描述回来后继续被挂起的工具循环(2026-08-23)
+// 识图(<<SEE:>>)结果轮询: 视觉模型描述回来后继续被挂起的工具循环(2026-08-23);
+// autoplay 观察循环的自动识图(截图后插件直调视觉模型)也走这里回传(2026-08-24)
 void PollVisionStep();
+
+// 网页抓取(<<FETCH:>>)结果轮询: 抓到的网页正文并回同轮工具结果、继续被挂起的工具循环
+// (2026-11-14; 定义在匿名命名空间之外, 与 PollVisionStep 同处 p2dsui 作用域)
+void PollFetchStep();
 
 } // namespace p2dsui

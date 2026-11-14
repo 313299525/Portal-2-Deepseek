@@ -16,35 +16,49 @@
 //   [turn]
 //   time=2026-08-20 18:30:05
 //   level=sp_a1_intro1
-//   player=player=名字 pos=(x,y,z)   <- 可选行, 玩家名+坐标(多人分号拼接)
+//   player=名字 pos=(x,y,z) ang=(yaw,pitch)   <- 可选行, 玩家名+坐标+本地玩家视角角(多人分号拼接)
 //   [user]
 //   <用户发言或智能体工具结果, 可多行; 按行写, 解析按行拼回>
 //   [assistant]
 //   <回复, 可多行; 按行写, 解析拼回>
 //
 // 元数据 = time(发言时间) + level(主菜单=mainmenu / 游戏中=地图名)
-//          + player(玩家名/坐标, 2026-08-21),
+//          + player(玩家名/坐标/本地玩家视角角, 2026-08-21 坐标 / 2026-08-24 视角角),
 // 在提问发生时冻结一次, 此后永不改写(缓存友好).
 // 注意: user/assistant 内容里单独一行恰好等于 [turn]/[user]/[assistant]
 //       会被误判为标记(格式固有限制, 关卡描述/回复含这种行概率极低).
 // ============================================================================
 
-#define P2DS_MAX_TURNS 40   // 内存/发送窗口的轮次上限(超出丢弃最旧, 旧轮次仍在文件里)
+// 内存/发送窗口的轮次上限(超出丢弃最旧, 旧轮次仍在文件里)
+// 2026-11-14 (v0.5.0): 40 -> 16, 且到顶一次性丢 kDropBatch=8 条(见 AddTurnToMemory).
+// 为什么: 每轮都往请求里塞 40 轮历史, 前缀缓存又只在"头部完全不变"时才命中——
+// 每多一轮就多几千 token 的 miss; 一次性丢 8 条则能让缓存前缀稳定 8 轮, 而不是
+// 每轮都丢掉最旧 1 条、把整段前缀打乱重算
+#define P2DS_MAX_TURNS 16
+#define P2DS_DROP_BATCH 8
 
 namespace p2dshist {
 
 struct Turn {
     char time[32];       // "2026-08-20 18:30:05"
     char level[96];      // "mainmenu" 或地图名(如 "sp_a1_intro1")
-    char player[256];    // 玩家名+坐标元数据段(如 "player=Chell pos=(1,2,3)"; 可空)
+    char player[256];    // 玩家名+坐标+视角角元数据段(如 "player=Chell pos=(1,2,3) ang=(45,-10)"; 可空)
     char user[16384];    // 用户发言或智能体工具结果(UTF-8, 可多行; 16384 容纳
                          // "[关卡 地图名.txt 的描述]\n" 前缀 + 满 8KB 关卡描述)
-    char assistant[2048];// DeepSeek 回复(UTF-8, 可多行)
+    char assistant[24576];// DeepSeek 回复(UTF-8, 可多行). 2026-11-14 (v0.5.0): 2048 -> 24576,
+                          // 与 p2dsnet::g_ChatReply 同尺寸——2048 只够约 680 个汉字, 半句话
+                          // 存进历史后下一轮模型会接着残句往下说
 };
 
 // 初始化: 设置会话目录并加载最新会话的最后若干轮次. 失败返回 false(插件继续可用).
-// visionMode = true 时使用独立的识图模式会话文件(conv_vision_*.txt, 2026-08-23).
-bool Init(const char* convDir, bool visionMode = false);
+// visionMode = true 时使用独立的识图模式会话文件(conv_vision_*.txt, 2026-08-23);
+// autoplayMode = true 时使用独立的自动游玩会话文件(conv_autoplay_*.txt, 2026-08-24),
+// 与文本/识图模式互不混写(开启自动游玩时还会先 Clear 清空再开新文件).
+// forceNew = true 时**跳过加载旧会话**(2026-08-29): 每次都从全新空会话开始,
+// 但旧会话文件保留为存档(StartAutoPlay 不再删除磁盘文件——用户要求"历史不
+// 被读取, 但也要保存下来").
+bool Init(const char* convDir, bool visionMode = false, bool autoplayMode = false,
+          bool forceNew = false);
 
 // 当前内存中的轮次数(0 = 最旧)
 int TurnCount();

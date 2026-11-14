@@ -1,0 +1,29 @@
+# 换行：仓库内统一存 LF，检出时按平台转换（Windows 上 core.autocrlf=true 即 CRLF）
+* text=auto
+
+# 源码与脚本明确按文本处理
+*.c      text
+*.cpp    text
+*.h      text
+*.hpp    text
+*.ps1    text
+*.md     text
+*.txt    text
+*.res    text
+*.html   text
+*.vcxproj text
+*.filters text
+*.slnx   text
+
+# 二进制资源：不做任何换行/编码转换，也不参与文本 diff
+*.png  binary
+*.jpg  binary
+*.jpeg binary
+*.tga  binary
+*.ico  binary
+*.dll  binary
+*.lib  binary
+*.pdb  binary
+
+# 发布说明与总结按 Markdown 渲染
+*.md linguist-documentation

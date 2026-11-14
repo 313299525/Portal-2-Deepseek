@@ -23,18 +23,30 @@ int PollTestState();
 // 结果说明(state 为 2/3 时有效, 英文).
 const char* GetTestMessage();
 
+// 强制取消进行中的连接测试请求(2026-08-24, p2ds_exit 预取消/Shutdown 用;
+// 与 CancelChatRequest 同款"谁取出谁关闭"互斥). 空闲时调用为无害空操作.
+void CancelTestRequest();
+
+// 等待全部工作线程退出(2026-08-24, p2ds_exit 用): 调用方应先取消全部请求再
+// 等待, 保证 FreeLibrary 时没有任何本模块线程在跑. 每个线程最多等 timeoutMs;
+// 超时打 WARNING 并返回 false(此时不应继续卸载).
+bool WaitAllThreads(DWORD timeoutMs);
+
 // 对话请求中的一条消息(按数组顺序发送; 惯例: 系统提示词 -> 历史轮次 -> 当前提问)
 struct ChatMessage {
     const char* role;   // "system" / "user" / "assistant"
     const char* text;   // UTF-8, 会被拷贝
 };
 
-// 启动一次对话请求. 所有参数都会被拷贝. 三条路线(参考 ds-chat 项目实现原理):
-//   thinking - 深度思考: 开 -> "thinking":{"type":"enabled"}; 关 -> 显式 "disabled"
-//   search   - 联网搜索: 走 Responses API(/responses + tools:[web_search]);
-//              搜索+思考一次完成; 搜索+不思考用两步法(先只抓来源注入最后一条
-//              用户消息, 再走 chat/completions 且 thinking=disabled, 绕开
-//              "Responses API 强制思考")
+// 启动一次对话请求. 所有参数都会被拷贝. 单条路线(2026-11-14 按官方文档改为
+// chat/completions, 旧的 /responses + 自写 SSE 路线已删除):
+//   thinking - 深度思考: "thinking":{"type":"enabled|disabled"}(关=disabled)
+//   search   - 联网搜索: 在同一个 chat/completions 请求里声明
+//              "tools":[{"type":"deepseek_web_search"}], 由服务端自己检索/开网页;
+//              真正读过的网页从响应里 server_tool_calls[].calls[].sources[] 与
+//              annotations[].url_citation 精确取(见 P2dsNet.cpp 的 CollectChatSources),
+//              回答末尾自动附 [来源] 列表, 控制台打 P2DS: search sources: N.
+//              开思考 = 官方"深度思考搜索"(多轮检索), 关思考 = 普通联网搜索
 // 返回 false 表示已有请求在跑.
 bool StartChatRequest(const char* key, const char* model,
                       bool thinking, bool search,
@@ -50,9 +62,10 @@ void CancelChatRequest();
 // 对话回复文本(state=2 时有效; state=3 时为错误说明).
 const char* GetChatReply();
 
-// ---- 识图请求(2026-08-23, <<SEE:>> 用): 本地截图 -> base64 -> 视觉模型 -> 描述 ----
-// 独立状态机/线程/取消句柄, 可与对话请求并行(模型选了 Vision 时主对话就是视觉模型,
-// 文本模式下 <<SEE:>> 也会临时调视觉模型, 拿回文字描述入史).
+// ---- 识图请求(2026-08-23, <<SEE:>> 用): 本地截图 -> base64 -> 模型识图 -> 描述 ----
+// 独立状态机/线程/取消句柄, 可与对话请求并行. 2026-11-14: 官方不再有独立视觉模型,
+// deepseek-flash(V4.1) 内置图像理解, 调用方传 P2DS_API_VISION; 识图模式(Vision)
+// 现在是"看图 + 独立会话历史"的模式概念, 不再换模型.
 bool StartVisionRequest(const char* key, const char* model, const char* imagePath,
                         const char* prompt);
 // 轮询识图状态: 0=空闲 1=请求中 2=成功 3=失败(终态读取后自动复位).
@@ -61,6 +74,20 @@ int PollVisionState();
 const char* GetVisionReply();
 // 强制取消进行中的识图请求(关闭 WinHTTP 请求句柄, 工作线程以失败结束).
 void CancelVisionRequest();
+
+// ---- 网页抓取(2026-11-14, AI 的 <<FETCH:url>> 与控制台 p2ds_fetch 用) ----
+// 走官方原始接口 POST /v1/tools/fetch {"url"} -> {title, content(Markdown)};
+// 抓取在服务端完成, 插件只负责把正文塞进上下文. 独立状态机/线程/取消句柄.
+bool StartFetchRequest(const char* key, const char* url);
+// 轮询抓取状态: 0=空闲 1=请求中 2=成功 3=失败(终态读取后自动复位).
+int PollFetchState();
+// 成功时的页面标题 / 正文(Markdown, 已截断到 24 KB; state=2 时有效).
+const char* GetFetchTitle();
+const char* GetFetchBody();
+// 失败原因(state=3 时有效).
+const char* GetFetchError();
+// 强制取消进行中的抓取请求.
+void CancelFetchRequest();
 
 // 等待工作线程结束(卸载时调用).
 void Shutdown();

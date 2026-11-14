@@ -127,7 +127,12 @@ void DoReadLevel(const char* name, char* result, size_t cap) {
     char fixed[80];
     if (name && name[0]) {
         size_t len = strlen(name);
-        if (len >= 4 && strcmp(name + len - 4, ".txt") == 0) {
+        if (len >= 5 && _stricmp(name + len - 4, ".bsp") == 0) {
+            // 2026-08-29: AI 可能直接拿元数据 level 当文件名(旧会话/旧日志里
+            // level 曾带 .bsp 后缀), 剥掉再补 .txt——否则读 sp_a1_intro1.bsp.txt
+            // 不存在. (g_CurLevelName 现在已统一剥 .bsp, 这是旧数据的双保险)
+            snprintf(fixed, sizeof(fixed), "%.*s.txt", static_cast<int>(len - 4), name);
+        } else if (len >= 4 && strcmp(name + len - 4, ".txt") == 0) {
             snprintf(fixed, sizeof(fixed), "%s", name);        // 已带 .txt, 直接读
         } else {
             snprintf(fixed, sizeof(fixed), "%s.txt", name);    // 缺扩展名, 补上

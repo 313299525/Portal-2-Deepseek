@@ -20,6 +20,7 @@ int  g_TurnCount = 0;
 
 // 识图模式(2026-08-23): true = 会话文件用 conv_vision_* 前缀, 与普通文本对话隔离
 bool g_VisionMode = false;
+bool g_AutoPlayMode = false;   // 自动游玩模式: conv_autoplay_* 独立会话(2026-08-24)
 
 // 进行中的轮次(提问已冻结, 回复未回)
 bool g_HasPending = false;
@@ -102,7 +103,8 @@ void CollapseRepeatedParagraphs(char* s) {
 void MakeSessionName(char* out, size_t cap) {
     SYSTEMTIME st;
     GetLocalTime(&st);
-    const char* prefix = g_VisionMode ? "conv_vision_" : "conv_";
+    const char* prefix = g_AutoPlayMode ? "conv_autoplay_"
+                          : (g_VisionMode ? "conv_vision_" : "conv_");
     for (int attempt = 0; ; ++attempt) {
         char name[64];
         if (attempt == 0) {
@@ -126,10 +128,15 @@ void MakeSessionName(char* out, size_t cap) {
 }
 
 // 追加到内存轮次(满则丢最旧; 旧轮次仍保留在文件里)
+// 2026-11-14 (v0.5.0): 到顶时一次性丢 P2DS_DROP_BATCH 条, 不是每轮丢 1 条.
+// 原因: 服务端前缀缓存要求请求头部的消息序列完全一致, 每轮丢 1 条会让缓存前缀
+// 轮轮作废(命中率归零, 输入按原价计费); 批量丢则连续 8 轮前缀稳定, 缓存能命中
 void AddTurnToMemory(const Turn& t) {
-    if (g_TurnCount == P2DS_MAX_TURNS) {
-        memmove(&g_Turns[0], &g_Turns[1], sizeof(Turn) * (P2DS_MAX_TURNS - 1));
-        g_TurnCount = P2DS_MAX_TURNS - 1;
+    if (g_TurnCount >= P2DS_MAX_TURNS) {
+        const int drop = (P2DS_MAX_TURNS > P2DS_DROP_BATCH) ? P2DS_DROP_BATCH
+                                                            : (P2DS_MAX_TURNS - 1);
+        memmove(&g_Turns[0], &g_Turns[drop], sizeof(Turn) * (P2DS_MAX_TURNS - drop));
+        g_TurnCount = P2DS_MAX_TURNS - drop;
     }
     g_Turns[g_TurnCount++] = t;
 }
@@ -249,7 +256,9 @@ int LoadSessionFile(const char* path, Turn* out, int maxTurns) {
 // 排除 conv_vision_*(两种模式的会话文件共存, 互不读取)
 bool FindNewestSession(char* out, size_t cap) {
     char pattern[MAX_PATH];
-    if (g_VisionMode) {
+    if (g_AutoPlayMode) {
+        snprintf(pattern, sizeof(pattern), "%s\\conv_autoplay_*.txt", g_ConvDir);
+    } else if (g_VisionMode) {
         snprintf(pattern, sizeof(pattern), "%s\\conv_vision_*.txt", g_ConvDir);
     } else {
         snprintf(pattern, sizeof(pattern), "%s\\conv_*.txt", g_ConvDir);
@@ -263,7 +272,9 @@ bool FindNewestSession(char* out, size_t cap) {
     char name[64] = {0};
     do {
         if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
-        if (!g_VisionMode && strncmp(fd.cFileName, "conv_vision_", 12) == 0) continue;
+        if (!g_VisionMode && !g_AutoPlayMode &&
+            (strncmp(fd.cFileName, "conv_vision_", 12) == 0 ||
+             strncmp(fd.cFileName, "conv_autoplay_", 14) == 0)) continue;
         if (CompareFileTime(&fd.ftLastWriteTime, &newest) > 0) {
             newest = fd.ftLastWriteTime;
             snprintf(name, sizeof(name), "%s", fd.cFileName);
@@ -278,25 +289,30 @@ bool FindNewestSession(char* out, size_t cap) {
 
 } // namespace
 
-bool Init(const char* convDir, bool visionMode) {
+bool Init(const char* convDir, bool visionMode, bool autoplayMode, bool forceNew) {
     g_TurnCount = 0;
     g_HasPending = false;
     g_SessionFile[0] = 0;
     if (!convDir || !convDir[0]) return false;
     snprintf(g_ConvDir, sizeof(g_ConvDir), "%s", convDir);
-    g_VisionMode = visionMode;   // 必须先于 MakeSessionName/FindNewestSession 设置
+    g_VisionMode = visionMode;    // 必须先于 MakeSessionName/FindNewestSession 设置
+    g_AutoPlayMode = autoplayMode;   // 同上(2026-08-24)
 
+    // 2026-08-29: forceNew = 跳过加载旧会话(StartAutoPlay 用)——每次开启
+    // autoplay 都从全新空会话开始, 旧 conv_autoplay_* 文件保留为存档
+    // (旧实现是删文件, 历史直接丢失; 用户要求"不读取但保存")
     char name[64];
-    if (FindNewestSession(name, sizeof(name))) {
+    if (!forceNew && FindNewestSession(name, sizeof(name))) {
         char path[MAX_PATH];
         snprintf(path, sizeof(path), "%s\\%s", g_ConvDir, name);
         g_TurnCount = LoadSessionFile(path, g_Turns, P2DS_MAX_TURNS);
         snprintf(g_SessionFile, sizeof(g_SessionFile), "%s", name);
         ConsoleMsg("P2DS: chat history loaded (%s mode, %d turns, session: %s)\n",
-                   visionMode ? "vision" : "text", g_TurnCount, g_SessionFile);
+                   autoplayMode ? "autoplay" : (visionMode ? "vision" : "text"),
+                   g_TurnCount, g_SessionFile);
     } else {
         ConsoleMsg("P2DS: no %s chat history yet (new session on first reply)\n",
-                   visionMode ? "vision" : "text");
+                   autoplayMode ? "autoplay" : (visionMode ? "vision" : "text"));
     }
     return true;
 }

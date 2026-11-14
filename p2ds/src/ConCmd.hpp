@@ -42,6 +42,12 @@ struct CCommand {
     const char* Arg(int nIndex) const {
         return m_ppArgv[nIndex];
     }
+    // 完整参数字符串(命令名之后、引擎填的原始字节流, 保留引号; 布局偏移 8).
+    // p2ds_wait 用它把"秒数之后的全部内容"原样取回——指令带空格也无需加引号
+    // (2026-08-24; 只读方法, 不改布局).
+    const char* ArgS() const {
+        return m_pArgSBuffer;
+    }
     const char* operator[](int nIndex) const {
         return Arg(nIndex);
     }

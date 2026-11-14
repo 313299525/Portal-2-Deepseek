@@ -5,6 +5,11 @@
 // 命令读写沙盒文件, 并能执行游戏控制台命令
 //
 // 命令协议(在回复中单独成行, 可多次出现; 关键词刻意从简, 减少输出 token):
+//   <<A:动作>>                autoplay 玩家操作协议(2026-08-24, **不在这里解析**):
+//                            由 P2dsUI 的 ProcessAutoPlayActions 逐行解析执行——
+//                            W/S/A/D/jump/duck/portal1/2/use 经 hold 队列(游戏时间),
+//                            look 经 GetViewAngles+增量->SetViewAngles(角度归一化),
+//                            wait 无操作; 详见 P2dsUI.cpp ExecuteAutoPlayAction.
 //   <<R:文件名>>              读取 p2ds_content\files\ 下的文本文件;
 //                            插件会把内容作为新一条用户消息追加进对话(并记入历史)
 //   <<RL:文件名>>             只读 p2ds_content\level_description\ 下的关卡描述

@@ -101,6 +101,8 @@ enum { kDPT_Int = 0, kDPT_Float, kDPT_Vector, kDPT_VectorXY, kDPT_String,
 typedef bool (__thiscall* FnGetPlayerInfo)(void*, int, void*);   // 索引 8
 typedef int  (__thiscall* FnGetMaxClients)(void*);               // 索引 20
 typedef int  (__thiscall* FnGetLocalPlayer)(void*);              // 索引 12
+// GetViewAngles(虚表 18, SAR 9568, Win/Linux 均 18): 出参 QAngle(3 float), 2026-08-24 新增
+typedef int  (__thiscall* FnGetViewAngles)(void*, float*);
 
 // IClientEntityList (VClientEntityList003)
 typedef void* (__thiscall* FnGetClientEntity)(void*, int);       // 索引 3
@@ -113,6 +115,7 @@ void* g_EntityList    = nullptr;
 FnGetPlayerInfo    GetPlayerInfoFn    = nullptr;
 FnGetMaxClients    GetMaxClientsFn    = nullptr;
 FnGetLocalPlayer   GetLocalPlayerFn   = nullptr;
+FnGetViewAngles    GetViewAnglesFn    = nullptr;   // 视角角(2026-08-24)
 FnGetClientEntity  GetClientEntityFn  = nullptr;
 FnGetDataDescMap   GetDataDescMapFn   = nullptr;
 FnGetDataDescMap   GetPredDescMapFn   = nullptr;
@@ -328,10 +331,11 @@ bool GetOriginViaRecvTable(void* ent, float* out, bool verbose) {
 // 取单个玩家(entindex)的名字与坐标; 名字非空才算有效玩家.
 // 注意: GetPlayerInfo 写入完整 player_info_t(约 140 字节), 缓冲必须够大(防越界).
 bool GetOnePlayer(int entnum, char* nameOut, size_t nameCap, float* pos, bool* hasPos,
-                  bool verbose) {
+                  float* angOut, bool* hasAng, bool verbose) {
     char infoBuf[256];
     memset(infoBuf, 0, sizeof(infoBuf));
     *hasPos = false;
+    *hasAng = false;
     nameOut[0] = 0;
     if (!GetPlayerInfoFn || !GetPlayerInfoFn(g_EngineClient, entnum, infoBuf)) {
         if (verbose) ConsoleMsg("P2DS: GetPlayerInfo(%d) failed\n", entnum);
@@ -377,7 +381,7 @@ bool GetOnePlayer(int entnum, char* nameOut, size_t nameCap, float* pos, bool* h
                 pos[1] = v[1];
                 pos[2] = v[2];
                 *hasPos = true;
-                if (verbose) ConsoleMsg("P2DS:   origin=%.0f,%.0f,%.0f\n", v[0], v[1], v[2]);
+                if (verbose) ConsoleMsg("P2DS:   origin=%.2f,%.2f,%.2f\n", v[0], v[1], v[2]);
             } else if (verbose) {
                 ConsoleMsg("P2DS:   m_vecAbsOrigin NOT found; dumping vector fields:\n");
                 if (GetDataDescMapFn && IsExecutablePtr(GetDataDescMapFn)) {
@@ -387,6 +391,39 @@ bool GetOnePlayer(int entnum, char* nameOut, size_t nameCap, float* pos, bool* h
             }
         } else if (verbose) {
             ConsoleMsg("P2DS: player %d entity invalid, skipped\n", entnum);
+        }
+    }
+
+    // 视角角(2026-08-24, autoplay 规划 <<A:look>> 用): 引擎 GetViewAngles
+    // (虚表 18, SAR 9568, Win/Linux 均 18) 只返回本地玩家视角, QAngle 布局为
+    // (pitch, yaw, roll) —— 输出 ang=(pitch,yaw) **符合 Source 引擎 QAngle
+    // 规范(x=pitch 俯仰, y=yaw 水平)**. 曾输出 (yaw,pitch) 与规范相反, 已按
+    // 用户要求改回规范顺序(2026-08-24). 仅当前玩家 == 本地玩家
+    // (GetLocalPlayer 索引 12, 此前已取未用) 时才附加; 数值做 NaN/范围校验
+    // 防垃圾值. 多人模式下远程玩家段不带 ang(引擎无此通道; 未来必要时走
+    // RecvTable m_angEyeAngles 扩展, 与坐标同款网络表路径).
+    if (GetLocalPlayerFn && GetViewAnglesFn && IsExecutablePtr(GetViewAnglesFn)) {
+        int localIdx = GetLocalPlayerFn(g_EngineClient);
+        if (localIdx == entnum) {
+            float va[3] = {0, 0, 0};
+            int ok = GetViewAnglesFn(g_EngineClient, va);
+            // QAngle: va[0]=pitch, va[1]=yaw, va[2]=roll(引擎规范)
+            if (ok && va[0] == va[0] && va[1] == va[1] &&
+                va[0] > -180.0f && va[0] < 180.0f &&
+                va[1] > -360.0f && va[1] < 360.0f) {
+                angOut[0] = va[0];   // pitch(俯仰角, **正=下俯/低头, 负=上仰/抬头**, 0=水平)
+                                     // —— Source QAngle 规范 x 位(2026-08-29 修正注释:
+                                     // 曾误写"正=上仰", 与引擎相反, 提示词同步修过)
+                angOut[1] = va[1];   // yaw(水平角, **正=左转/顺时针, 负=右转/逆时针**;
+                                     // yaw=0 面向 x 增加, 90 面向 y 增加, 180 面向 x 减少,
+                                     // -90 面向 y 减少——2026-08-29 用户实测) —— 规范 y 位
+                *hasAng = true;
+                if (verbose) {
+                    ConsoleMsg("P2DS:   view pitch=%.2f yaw=%.2f\n", angOut[0], angOut[1]);
+                }
+            } else if (verbose) {
+                ConsoleMsg("P2DS:   view angles invalid (ok=%d)\n", ok);
+            }
         }
     }
     return true;
@@ -400,6 +437,12 @@ bool Init(void* engineClient) {
         GetPlayerInfoFn  = reinterpret_cast<FnGetPlayerInfo>(VMT(g_EngineClient, 8));
         GetMaxClientsFn  = reinterpret_cast<FnGetMaxClients>(VMT(g_EngineClient, 20));
         GetLocalPlayerFn = reinterpret_cast<FnGetLocalPlayer>(VMT(g_EngineClient, 12));
+        // 视角角(2026-08-24): SAR 9568 GetViewAngles=18(Win/Linux 均 18);
+        // 槽位先过可执行校验再存, 防版本漂移拿到垃圾指针(与 datamap 同款纪律)
+        void* f18 = VMT(g_EngineClient, 18);
+        if (IsExecutablePtr(f18)) {
+            GetViewAnglesFn = reinterpret_cast<FnGetViewAngles>(f18);
+        }
     }
     g_EntityList = GetInterface("client.dll", "VClientEntityList003");
     if (g_EntityList) {
@@ -419,10 +462,12 @@ void BuildMeta(char* out, size_t cap) {
     out[0] = 0;
     if (!g_EngineClient || !GetPlayerInfoFn || !GetMaxClientsFn) return;
 
-    // 诊断节流: 每 10 次 BuildMeta 打印一次详细环节状态(排查坐标失败)
+    // 诊断节流: 只打印前 2 次(加载初期定位坐标问题用)——2026-08-29 起不再
+    // 每 10 次刷屏(autoplay 每轮多次 BuildMeta, % 10 节流在长时间游玩时仍每
+    // ~2 秒打一批, 控制台噪音大); 需要诊断时看 p2ds_ui_status 或临时加回
     static int metaCalls = 0;
     ++metaCalls;
-    bool verbose = (metaCalls <= 2) || (metaCalls % 10 == 0);
+    bool verbose = (metaCalls <= 2);
     if (verbose) ConsoleMsg("P2DS: BuildMeta #%d\n", metaCalls);
 
     // 本地玩家索引(单人取自己; 多人遍历 1..maxClients 收集所有有效玩家)
@@ -454,21 +499,34 @@ void BuildMeta(char* out, size_t cap) {
         }
     }
 
-    char seg[192];
+    char seg[256];
     size_t used = 0;
     for (int i = 1; i <= maxClients; ++i) {
         char pname[64];
         float pos[3];
         bool hasPos = false;
-        if (!GetOnePlayer(i, pname, sizeof(pname), pos, &hasPos, verbose)) continue;
+        float ang[2] = {0, 0};
+        bool hasAng = false;
+        if (!GetOnePlayer(i, pname, sizeof(pname), pos, &hasPos, ang, &hasAng,
+                          verbose)) {
+            continue;
+        }
         if (used > 0 && used + 2 < cap) {
             out[used++] = ';';
             out[used++] = ' ';
         }
+        // 坐标/角度保留两位小数(%.2f 自动四舍五入), 与系统提示词 §2 说明一致
         int n;
-        if (hasPos) {
-            n = snprintf(seg, sizeof(seg), "player=%s pos=(%.0f,%.0f,%.0f)",
+        if (hasPos && hasAng) {
+            n = snprintf(seg, sizeof(seg),
+                         "player=%s pos=(%.2f,%.2f,%.2f) ang=(%.2f,%.2f)",
+                         pname, pos[0], pos[1], pos[2], ang[0], ang[1]);
+        } else if (hasPos) {
+            n = snprintf(seg, sizeof(seg), "player=%s pos=(%.2f,%.2f,%.2f)",
                          pname, pos[0], pos[1], pos[2]);
+        } else if (hasAng) {
+            n = snprintf(seg, sizeof(seg), "player=%s ang=(%.2f,%.2f)",
+                         pname, ang[0], ang[1]);
         } else {
             n = snprintf(seg, sizeof(seg), "player=%s", pname);
         }
@@ -480,12 +538,68 @@ void BuildMeta(char* out, size_t cap) {
     if (verbose) ConsoleMsg("P2DS: meta result: [%s]\n", out);
 }
 
+// 仅本地玩家的元数据段(2026-08-24+, autoplay 静止观察专用, 见 PlayerMeta.hpp 注释):
+// 复用 GetOnePlayer 但只取本地玩家——合作模式下 BuildMeta 的远程玩家段随网络
+// 同步变化, 队友移动会导致 PollAutoPlayWatch 的 1.5 秒静止计时被无限重置.
+// 调用前校验 GetLocalPlayerFn 可执行(虚表索引漂移防护, 与 datamap 同款纪律).
+void BuildLocalMeta(char* out, size_t cap) {
+    out[0] = 0;
+    if (!g_EngineClient || !GetPlayerInfoFn || !GetLocalPlayerFn) return;
+    if (!IsExecutablePtr(reinterpret_cast<const void*>(GetLocalPlayerFn))) return;
+    int localIdx = GetLocalPlayerFn(g_EngineClient);
+    if (localIdx < 1) return;   // 主菜单/无本地玩家
+    char pname[64];
+    float pos[3];
+    bool hasPos = false;
+    float ang[2] = {0, 0};
+    bool hasAng = false;
+    if (!GetOnePlayer(localIdx, pname, sizeof(pname), pos, &hasPos, ang, &hasAng,
+                      false)) {
+        return;
+    }
+    if (hasPos && hasAng) {
+        snprintf(out, cap, "player=%s pos=(%.2f,%.2f,%.2f) ang=(%.2f,%.2f)",
+                 pname, pos[0], pos[1], pos[2], ang[0], ang[1]);
+    } else if (hasPos) {
+        snprintf(out, cap, "player=%s pos=(%.2f,%.2f,%.2f)",
+                 pname, pos[0], pos[1], pos[2]);
+    } else if (hasAng) {
+        snprintf(out, cap, "player=%s ang=(%.2f,%.2f)", pname, ang[0], ang[1]);
+    } else {
+        snprintf(out, cap, "player=%s", pname);
+    }
+}
+
+// 仅本地玩家的坐标(2026-08-29+, autoplay 撞墙检测用, 见 PlayerMeta.hpp 注释):
+// 复用 GetOnePlayer 只取本地玩家; GetLocalPlayerFn 调用前校验可执行(同款纪律).
+bool GetLocalPos(float* x, float* y, float* z) {
+    if (!g_EngineClient || !GetPlayerInfoFn || !GetLocalPlayerFn) return false;
+    if (!IsExecutablePtr(reinterpret_cast<const void*>(GetLocalPlayerFn))) return false;
+    int localIdx = GetLocalPlayerFn(g_EngineClient);
+    if (localIdx < 1) return false;   // 主菜单/无本地玩家
+    char pname[64];
+    float pos[3];
+    bool hasPos = false;
+    float ang[2] = {0, 0};
+    bool hasAng = false;
+    if (!GetOnePlayer(localIdx, pname, sizeof(pname), pos, &hasPos, ang, &hasAng,
+                      false)) {
+        return false;
+    }
+    if (!hasPos) return false;
+    *x = pos[0];
+    *y = pos[1];
+    *z = pos[2];
+    return true;
+}
+
 void Shutdown() {
     g_EngineClient  = nullptr;
     g_EntityList    = nullptr;
     GetPlayerInfoFn = nullptr;
     GetMaxClientsFn = nullptr;
     GetLocalPlayerFn = nullptr;
+    GetViewAnglesFn  = nullptr;
     GetClientEntityFn = nullptr;
     GetDataDescMapFn = nullptr;
     GetPredDescMapFn = nullptr;
