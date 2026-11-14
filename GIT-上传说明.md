@@ -48,14 +48,14 @@ git remote -v
 每次改完代码后，在 **PowerShell** 里执行下面这一条（**整条复制运行**）：
 
 ```powershell
-robocopy "D:\project\c++\Portal-2-Deepseek" "D:\git\Portal-2-Deepseek" /MIR /XD .git backups .vs obj bin lib "docs\deepseek-api\zh-cn" "docs\deepseek-api\en" /XF *.user *.log *.tmp "docs\deepseek-api\_sitemap.xml" /NFL /NDL /NJH /NJS
+robocopy "D:\project\c++\Portal-2-Deepseek" "D:\git\Portal-2-Deepseek" /MIR /XD .git backups .vs obj bin lib /XF *.user *.log *.tmp /NFL /NDL /NJH /NJS
 ```
 
 说明：
 
 - `/MIR`：让仓库目录和开发目录的内容**完全一致**（开发目录删掉的文件仓库目录也会删——所以**永远不要在仓库目录里单独改东西**）；
 - `/XD .git backups .vs obj bin lib`：不复制这些目录（`.git` 是仓库本身、`backups` 是本地备份、`obj/bin/lib` 是编译产物/第三方库，都不上传）；
-- `"docs\deepseek-api\zh-cn" "docs\deepseek-api\en"`：DeepSeek 官方文档的**本地镜像**（约 560KB，且是他家版权内容）也不上传，只上传我们自己写的 `docs/deepseek-api/README.md` 与抓取脚本 `fetch-docs.ps1`；需要时本地用 `fetch-docs.ps1` 重新抓；
+- `docs/deepseek-api/zh-cn/`、`docs/deepseek-api/en/`、`_sitemap.xml`：DeepSeek 官方文档的**本地镜像**（约 560KB，且是他家版权内容）虽然会被 robocopy 同步过去，但 `.gitignore` 里已经排除，**永远不会被提交**；仓库里只保留我们自己写的 `docs/deepseek-api/README.md` 与抓取脚本 `fetch-docs.ps1`，要完整镜像就在本地跑 `fetch-docs.ps1` 重新抓；
 - 运行后如果显示 “已复制/已移动” 若干文件，说明同步成功；显示 0 个也正常（表示没有变化）。
 
 > 坑：`/MIR` 会**删除**仓库目录里多出来的文件。如果你之前在仓库目录里放过别的东西，先挪走再运行。
@@ -112,7 +112,7 @@ git push
 
 ```powershell
 # 1. 同步文件
-robocopy "D:\project\c++\Portal-2-Deepseek" "D:\git\Portal-2-Deepseek" /MIR /XD .git backups .vs obj bin lib "docs\deepseek-api\zh-cn" "docs\deepseek-api\en" /XF *.user *.log *.tmp "docs\deepseek-api\_sitemap.xml" /NFL /NDL /NJH /NJS
+robocopy "D:\project\c++\Portal-2-Deepseek" "D:\git\Portal-2-Deepseek" /MIR /XD .git backups .vs obj bin lib /XF *.user *.log *.tmp /NFL /NDL /NJH /NJS
 
 # 2. 进仓库目录，看看改了什么
 cd D:\git\Portal-2-Deepseek
