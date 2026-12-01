@@ -26,6 +26,7 @@
 #include "pch.h"
 #include "P2dsAsr.hpp"
 #include "Console.hpp"
+#include "P2dsCrash.hpp"
 
 #include <winhttp.h>
 #include <mmsystem.h>
@@ -34,6 +35,7 @@
 #include <cstdlib>
 #include <cstdarg>
 #include <cstring>
+#include <cmath>
 #include <process.h>
 
 #pragma comment(lib, "winmm.lib")
@@ -131,6 +133,7 @@ const int    kBufferCount    = 8;                           // 8 x 100 ms 在途
 const size_t kBufferBytes    = 3200;                        // 每块 100 ms
 const size_t kMaxPcmBytes    = 8u * 1024u * 1024u - 8192u;  // 官方 8 MiB 上限留头部余量
 const size_t kMinPcmBytes    = 12800u;                      // 0.4 秒以下算误触
+const double kSilencePeakDb  = -55.0;                       // 峰值低于此值当作麦克风没采到声音(不上传)
 const int    kHardMaxSec     = 120;                         // 官方 120 秒上限
 const char*  kBoundary       = "----P2DSAsrBoundary5f3a9c1d";
 
@@ -198,6 +201,40 @@ void WriteWavHeader(char* h, unsigned int dataBytes) {
     PutU16LE(h + 34, (unsigned int)kBitsPerSample);
     memcpy(h + 36, "data", 4);
     PutU32LE(h + 40, dataBytes);
+}
+
+// ---------------------------------------------------------------------------
+// 采集电平: 16 位小端单声道 -> 峰值 / RMS(dBFS; 全 0 记为 -120)
+// 2026-11-30: 服务器回 200 但 text 为空时分不清「麦克风录到静音」还是「服务器没听懂」.
+// 上传前算这两个值: 静音直接本地拦掉, 省一次请求与等待.
+// ---------------------------------------------------------------------------
+void MeasureLevels(const char* pcm, size_t len, double* peakDb, double* rmsDb) {
+    *peakDb = -120.0;
+    *rmsDb = -120.0;
+    const size_t n = len / 2;
+    if (n == 0) {
+        return;
+    }
+    const unsigned char* b = reinterpret_cast<const unsigned char*>(pcm);
+    int peak = 0;
+    double sumSq = 0.0;
+    for (size_t i = 0; i < n; ++i) {
+        const int lo = static_cast<int>(b[i * 2]);
+        const int hi = static_cast<int>(b[i * 2 + 1]);
+        int s = lo | (hi << 8);
+        if (s >= 32768) {
+            s -= 65536;
+        }
+        const int a = s < 0 ? -s : s;
+        if (a > peak) {
+            peak = a;
+        }
+        sumSq += static_cast<double>(s) * static_cast<double>(s);
+    }
+    const double p = static_cast<double>(peak) / 32768.0;
+    const double r = sqrt(sumSq / static_cast<double>(n)) / 32768.0;
+    *peakDb = p > 0.0 ? 20.0 * log10(p) : -120.0;
+    *rmsDb = r > 0.0 ? 20.0 * log10(r) : -120.0;
 }
 
 // ---------------------------------------------------------------------------
@@ -475,7 +512,7 @@ bool CaptureLoop() {
 // ---------------------------------------------------------------------------
 // 上传: 内存里拼 WAV + multipart, 一次 POST 发完, 解析 text / duration_ms
 // ---------------------------------------------------------------------------
-bool UploadPcm(const char* key, const char* pcm, size_t pcmLen) {
+bool UploadPcm(const char* key, const char* pcm, size_t pcmLen, double sec, double peakDb) {
     if (!LoadWinHttp()) {
         SetError("winhttp.dll unavailable");
         return false;
@@ -612,7 +649,7 @@ bool UploadPcm(const char* key, const char* pcm, size_t pcmLen) {
 
         char text[sizeof(g_ResultText)];
         if (!JsonGetString(resp, "text", text, sizeof(text))) {
-            SetError("no text in reply: %.200s", respLen ? resp : "(empty)");
+            SetError("heard nothing in %.2f s (peak %.1f dBFS) - speak closer to the mic", sec, peakDb);
             break;
         }
         int ms = 0;
@@ -643,6 +680,8 @@ bool UploadPcm(const char* key, const char* pcm, size_t pcmLen) {
 // 工作线程: 等任务 -> 录音 -> (未被取消则)上传 -> 复位状态
 // ---------------------------------------------------------------------------
 unsigned __stdcall WorkerProc(void* /*param*/) {
+    p2dscrash::SetThreadTag("asr");
+    p2dscrash::SetStage("AsrWorker: record/upload");
     for (;;) {
         WaitForSingleObject(g_Wake, 100);
         if (InterlockedCompareExchange(&g_Shutdown, 0, 0) != 0) {
@@ -678,9 +717,14 @@ unsigned __stdcall WorkerProc(void* /*param*/) {
         }
 
         const double sec = (double)g_PcmLen / (double)kBytesPerSecond;
+        double peakDb = -120.0;
+        double rmsDb = -120.0;
+        if (g_Pcm && g_PcmLen) {
+            MeasureLevels(g_Pcm, g_PcmLen, &peakDb, &rmsDb);
+        }
         if (g_Pcm) {
-            ConsoleMsg("P2DS: asr: captured %.2f s (%u bytes)\n",
-                       sec, (unsigned int)g_PcmLen);
+            ConsoleMsg("P2DS: asr: captured %.2f s (%u bytes, peak %.1f dBFS, rms %.1f dBFS)\n",
+                       sec, (unsigned int)g_PcmLen, peakDb, rmsDb);
         }
 
         const bool cancelled = InterlockedCompareExchange(&g_CancelCap, 0, 0) != 0;
@@ -698,10 +742,22 @@ unsigned __stdcall WorkerProc(void* /*param*/) {
             continue;
         }
 
+        // 1b) 静音直接本地拦: 麦没采到声音时上传必然空文本, 白等 3 秒
+        if (peakDb <= kSilencePeakDb) {
+            SetError("the microphone captured no sound (peak %.1f dBFS, %.2f s) - check the Windows input device",
+                     peakDb, sec);
+            free(g_Pcm);
+            g_Pcm = nullptr;
+            g_PcmLen = 0;
+            InterlockedExchange(&g_CancelCap, 0);
+            InterlockedExchange(&g_State, 0);
+            continue;
+        }
+
         // 2) 上传识别
         InterlockedExchange(&g_State, 2);
         ConsoleMsg("P2DS: asr: uploading %u bytes ...\n", (unsigned int)(44 + g_PcmLen));
-        const bool uploaded = UploadPcm(key, g_Pcm, g_PcmLen);
+        const bool uploaded = UploadPcm(key, g_Pcm, g_PcmLen, sec, peakDb);
         if (!uploaded && g_LastError[0] == 0) {
             SetError("recognition failed");
         }

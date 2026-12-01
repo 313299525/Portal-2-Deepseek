@@ -1,6 +1,7 @@
 ﻿#include "pch.h"
 #include "P2dsNet.hpp"
 #include "Console.hpp"
+#include "P2dsCrash.hpp"
 
 #include <winhttp.h>
 
@@ -91,6 +92,8 @@ void Fail(const char* msg) {
 }
 
 unsigned __stdcall TestThread(void* param) {
+    p2dscrash::SetThreadTag("net-test");
+    p2dscrash::SetStage("TestThread: key test request");
     char* key = static_cast<char*>(param);
 
     if (!LoadWinHttp()) {
@@ -137,18 +140,32 @@ unsigned __stdcall TestThread(void* param) {
     g_Api.AddRequestHeaders(hReq, header, static_cast<unsigned long>(-1L),
                             WINHTTP_ADDREQ_FLAG_ADD);
 
-    if (!g_Api.SendRequest(hReq, nullptr, 0, nullptr, 0, 0, nullptr)) {
+    // 计时(第九十轮): GET /models 只发一次, 分"握手+上传"与"等响应头"两段, 直接反映链路质量
+    const ULONGLONG tAll0 = GetTickCount64();
+    const int sendOkTest = g_Api.SendRequest(hReq, nullptr, 0, nullptr, 0, 0, nullptr);
+    const ULONGLONG tSent0 = GetTickCount64();
+    if (!sendOkTest) {
+        ConsoleMsg("P2DS: connection test timing: send failed after %lu ms (DNS/TCP/TLS/upload)\n",
+                   static_cast<unsigned long>(tSent0 - tAll0));
         Fail("Request failed (network error)");
     } else if (!g_Api.ReceiveResponse(hReq, nullptr)) {
+        ConsoleMsg("P2DS: connection test timing: sent in %lu ms, no response headers for %lu ms\n",
+                   static_cast<unsigned long>(tSent0 - tAll0),
+                   static_cast<unsigned long>(GetTickCount64() - tSent0));
         Fail("No response from server");
     } else {
+        const unsigned long msSend = static_cast<unsigned long>(tSent0 - tAll0);
+        const unsigned long msFirst = static_cast<unsigned long>(GetTickCount64() - tSent0);
         unsigned long status = 0;
         unsigned long size = sizeof(status);
         unsigned long index = 0;
         g_Api.QueryHeaders(hReq, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
                            WINHTTP_HEADER_NAME_BY_INDEX, &status, &size, &index);
         if (status == 200) {
-            snprintf(g_Message, sizeof(g_Message), "Connection OK (HTTP 200)");
+            ConsoleMsg("P2DS: connection test timing: send %lu ms, first byte %lu ms, total %lu ms\n",
+                       msSend, msFirst, msSend + msFirst);
+            snprintf(g_Message, sizeof(g_Message), "Connection OK (HTTP 200, %lu ms)",
+                     msSend + msFirst);
             InterlockedExchange(&g_State, 2);
         } else if (status == 401) {
             Fail("Invalid API key (HTTP 401)");
@@ -188,6 +205,11 @@ HANDLE        g_ChatThread = nullptr;
 // 句柄只有一个关闭者(谁取出谁负责关闭), 绝不双关
 static volatile PVOID g_ChatActiveReq = nullptr;
 
+// 取消序号(v0.6.0, 2026-11-14): CancelChatRequest 每次 +1. 工作线程开工时记下当时的
+// 值, 服务端错误自动重试前比对 —— 玩家按了 Stop/Clear 就不再重发, 否则"重试 2 次"
+// 会让 Stop 之后还在后台偷偷花钱.
+static volatile LONG g_ChatCancelSeq = 0;
+
 // 关闭请求句柄(唯一关闭者语义): 若句柄已被主线程取走取消, 这里不再重复关闭
 static void ChatReqDone(void* hReq) {
     if (InterlockedExchangePointer(&g_ChatActiveReq, nullptr) == hReq) {
@@ -203,6 +225,16 @@ struct ChatTask {
     int  msgCount;
     char roles[128];     // 每条消息一个角色码: 's'/'u'/'a'
     char* texts;         // malloc 拼接: 各消息文本依次以 \0 结尾
+    // v0.6.0 (2026-11-14, autoplay 单跳看图): 可选图片, 挂在**最后一条 user 消息**上.
+    // 为什么: 旧观察回环是"截图 -> 单独调一次识图 API 拿文字描述 -> 再决策", 两次网络
+    // 往返加起来每步 8~12 秒; flash 本身原生多模态(chat/completions 的 image_url),
+    // 把图直接塞进决策请求就只剩一次往返.
+    char imagePath[MAX_PATH];
+    // v0.6.0 (2026-11-14, 多帧历史): 每条消息一条附图路径, 依次以 \0 结尾(与 texts 同构).
+    // 空串 = 这条消息不带图. 为什么: 只挂"当前这一帧"时模型每轮都是第一次看见画面,
+    // 走两步就把路忘了; 最近几帧一起挂上, 它才有"刚才在哪 / 现在在哪"的连续感.
+    char* images;
+    bool noImages;   // true = 本次请求一张图都不挂(服务端拒图后的重发兜底)
 };
 
 // 取第 idx 条消息的文本(texts 里顺序存放)
@@ -210,6 +242,30 @@ const char* TaskText(const ChatTask* t, int idx) {
     const char* p = t->texts;
     for (int i = 0; i < idx; ++i) p += strlen(p) + 1;
     return p;
+}
+
+// 取第 idx 条消息的附图路径(空串 = 这条消息不带图; noImages 时全部按空处理)
+const char* MessageImage(const ChatTask* t, int idx) {
+    if (!t->images || t->noImages) return "";
+    const char* p = t->images;
+    for (int i = 0; i < idx; ++i) p += strlen(p) + 1;
+    return p;
+}
+
+// 本次请求实际要挂的图片张数(日志与拒图兜底判断用)
+int CountChatImages(const ChatTask* t) {
+    int n = 0;
+    for (int i = 0; i < t->msgCount; ++i) {
+        if (MessageImage(t, i)[0]) ++n;
+    }
+    return n;
+}
+
+// 释放 BuildChatBody 编好的每张图 base64
+void FreeChatImages(char** b64s, int count) {
+    if (!b64s) return;
+    for (int i = 0; i < count; ++i) free(b64s[i]);
+    free(b64s);
 }
 
 void ChatFail(const char* msg) {
@@ -396,7 +452,12 @@ void ApplySearchSources(const char* resp, char* reply, size_t cap) {
     for (int i = 0; i < n; ++i) {
         ConsoleMsg("  [%d] %s | %s\n", i + 1, srcs[i].url, srcs[i].title);
     }
-    AppendSourcesToReply(srcs, n, reply, cap);
+    // 2026-11-18(第九十一轮, 用户要求): 不再把来源列表附进回复——玩家只要答案,
+    // 每次联网都在聊天窗刷 6 条标题+链接太长. 来源仍打在控制台上面几行(排查够用);
+    // 需要恢复时把下面这行取消注释即可, AppendSourcesToReply 保持原样.
+    // AppendSourcesToReply(srcs, n, reply, cap);
+    (void)reply;
+    (void)cap;
 }
 
 // 解析失败诊断: 把原始响应写到 DLL 同目录 p2ds_content\search_debug.txt
@@ -418,8 +479,17 @@ void DumpSearchDebug(const char* data, size_t len) {
 
 
 // 在 hConn 上执行一次 POST: 返回 HTTP 状态码(-1 = 网络错误); 响应体 0 结尾写入 outBuf
+// 计时(2026-11-18, 第九十轮): 三个可选出参给出分段耗时, 用来区分"握手慢 / 服务端慢 / 读包慢"
+//   outSendMs  = 发请求前 -> 请求体发完(DNS + TCP + TLS 握手 + 上传都算在这段)
+//   outFirstMs = 发完 -> 收到响应头(服务端思考/联网搜索; 非流式时通常占大头)
+//   outBodyMs  = 收到响应头 -> 响应体读完
 int PostJson(void* hConn, const wchar_t* path, const char* key, const char* body,
-             char* outBuf, size_t outCap, size_t* outLen) {    const wchar_t* accept[] = { L"application/json", nullptr };
+             char* outBuf, size_t outCap, size_t* outLen,
+             int* outSendMs = nullptr, int* outFirstMs = nullptr, int* outBodyMs = nullptr) {
+    if (outSendMs) *outSendMs = -1;
+    if (outFirstMs) *outFirstMs = -1;
+    if (outBodyMs) *outBodyMs = -1;
+    const wchar_t* accept[] = { L"application/json", nullptr };
     void* hReq = g_Api.OpenRequest(hConn, L"POST", path, nullptr, nullptr,
                                    accept, WINHTTP_FLAG_SECURE);
     if (!hReq) return -1;
@@ -432,17 +502,23 @@ int PostJson(void* hConn, const wchar_t* path, const char* key, const char* body
     g_Api.AddRequestHeaders(hReq, header, static_cast<unsigned long>(-1L),
                             WINHTTP_ADDREQ_FLAG_ADD);
     size_t bodyLen = strlen(body);
+    const ULONGLONG tSend0 = GetTickCount64();
     int sendOk = g_Api.SendRequest(hReq, nullptr, 0, const_cast<char*>(body),
                                    static_cast<unsigned long>(bodyLen),
                                    static_cast<unsigned long>(bodyLen), nullptr);
+    if (outSendMs) *outSendMs = static_cast<int>(GetTickCount64() - tSend0);
     if (!sendOk) {
         ChatReqDone(hReq);
         return -1;
     }
+    const ULONGLONG tFirst0 = GetTickCount64();
     if (!g_Api.ReceiveResponse(hReq, nullptr)) {
+        if (outFirstMs) *outFirstMs = static_cast<int>(GetTickCount64() - tFirst0);
         ChatReqDone(hReq);
         return -1;
     }
+    if (outFirstMs) *outFirstMs = static_cast<int>(GetTickCount64() - tFirst0);
+    const ULONGLONG tBody0 = GetTickCount64();
     unsigned long status = 0;
     unsigned long size = sizeof(status);
     unsigned long index = 0;
@@ -486,6 +562,7 @@ int PostJson(void* hConn, const wchar_t* path, const char* key, const char* body
     }
     outBuf[respLen] = 0;
     if (outLen) *outLen = respLen;
+    if (outBodyMs) *outBodyMs = static_cast<int>(GetTickCount64() - tBody0);
     ChatReqDone(hReq);
     return static_cast<int>(status);
 }
@@ -496,6 +573,50 @@ int PostJson(void* hConn, const wchar_t* path, const char* key, const char* body
 //   withSearch        true = 声明官方服务端联网工具 deepseek_web_search(2026-11-14)
 // 官方(guides/web_tools.md): 声明该工具后 temperature/top_p/seed 等采样参数会被服务端
 // 忽略, 所以搜索时不发 temperature; max_tokens 照常生效(限制的是每一步的输出长度).
+// v0.6.0: 请求挂图用的两个小工具(定义在文件后部的 Base64Encode 先声明)
+void Base64Encode(const unsigned char* src, size_t len, char* dst, size_t cap);
+
+// 单张聊天附图上限(与识图路径同量级; 官方单图 32MiB / 请求体 48MiB, 这里保守)
+const size_t kMaxChatImage = 8 * 1024 * 1024;
+
+// 按扩展名给 MIME(截图始终是 jpg, 其余是兜底)
+static const char* ImageMimeFromPath(const char* path) {
+    const char* dot = strrchr(path ? path : "", '.');
+    if (dot) {
+        if (!_stricmp(dot, ".png"))  return "image/png";
+        if (!_stricmp(dot, ".webp")) return "image/webp";
+        if (!_stricmp(dot, ".gif"))  return "image/gif";
+    }
+    return "image/jpeg";
+}
+
+// 读整个文件进堆缓冲(线程内调用; 调用方 free). 失败返回 nullptr.
+static unsigned char* LoadImageFile(const char* path, size_t* outLen) {
+    if (outLen) *outLen = 0;
+    FILE* f = fopen(path, "rb");
+    if (!f) return nullptr;
+    fseek(f, 0, SEEK_END);
+    long fsize = ftell(f);
+    fseek(f, 0, SEEK_SET);
+    if (fsize <= 0 || static_cast<size_t>(fsize) > kMaxChatImage) {
+        fclose(f);
+        return nullptr;
+    }
+    unsigned char* buf = static_cast<unsigned char*>(malloc(static_cast<size_t>(fsize)));
+    if (!buf) {
+        fclose(f);
+        return nullptr;
+    }
+    const size_t got = fread(buf, 1, static_cast<size_t>(fsize), f);
+    fclose(f);
+    if (got != static_cast<size_t>(fsize)) {
+        free(buf);
+        return nullptr;
+    }
+    if (outLen) *outLen = got;
+    return buf;
+}
+
 char* BuildChatBody(ChatTask* task, const char* extraForLastUser, bool withSearch) {
     size_t bodyNeed = 256;
     for (int i = 0; i < task->msgCount; ++i) {
@@ -504,9 +625,55 @@ char* BuildChatBody(ChatTask* task, const char* extraForLastUser, bool withSearc
     if (extraForLastUser) bodyNeed += strlen(extraForLastUser) * 2 + 64;
     if (withSearch) bodyNeed += 128;   // 联网工具声明(tools 数组)
 
+    // v0.6.0 (2026-11-14, 多帧历史): 每条消息都可能带附图(最近几帧 + 当前帧). base64
+    // 字符集只有 A-Za-z0-9+/= 与普通标点, **无需 JSON 转义**, 所以不经过 esc 缓冲
+    // (截图 base64 可达数百 KB, 转义缓冲只有几十 KB), 直接写进 body. 某张读不出来就那条
+    // 消息退回纯文本并告警, 绝不让整轮请求失败.
+    char** b64s = static_cast<char**>(calloc(static_cast<size_t>(task->msgCount), sizeof(char*)));
+    if (!b64s) return nullptr;
+    if (!task->noImages) {
+        for (int i = 0; i < task->msgCount; ++i) {
+            const char* path = MessageImage(task, i);
+            if (!path[0]) continue;
+            size_t imgLen = 0;
+            unsigned char* img = LoadImageFile(path, &imgLen);
+            if (!img) {
+                ConsoleMsg("P2DS: WARNING: cannot read image %s (text-only message)\n", path);
+                continue;
+            }
+            const size_t cap = (imgLen + 2) / 3 * 4 + 1;
+            char* enc = static_cast<char*>(malloc(cap));
+            if (enc) {
+                Base64Encode(img, imgLen, enc, cap);
+                b64s[i] = enc;
+                bodyNeed += strlen(enc) + 512;
+            }
+            free(img);
+        }
+    }
+
     char* body = static_cast<char*>(malloc(bodyNeed));
-    if (!body) return nullptr;
-    char esc[65536];   // 2026-08-29: 32768 不够——autoplay 提示词 41256 字节, 转义缓冲截断会劈开 UTF-8(HTTP 400)
+    if (!body) {
+        FreeChatImages(b64s, task->msgCount);
+        return nullptr;
+    }
+    // 2026-11-14 (v0.6.0 修): esc 原来是栈上固定 65536 字节. autoplay 提示词长到 64525 字节后,
+    // 转义结果超过 64 KB 被静默截断, 劈开 UTF-8 序列 -> HTTP 400
+    //   "messages[0].content: invalid unicode code point at line 1 column 65630"
+    // 改成按最长的一条消息动态分配(转义最坏 2 倍, 与上面 bodyNeed 的估法一致).
+    size_t escCap = 16;
+    for (int i = 0; i < task->msgCount; ++i) {
+        const size_t n = strlen(TaskText(task, i)) + 1;
+        if (n > escCap) escCap = n;
+    }
+    if (extraForLastUser) escCap += strlen(extraForLastUser) + 8;
+    escCap = (escCap + 8) * 2 + 16;
+    char* esc = static_cast<char*>(malloc(escCap));
+    if (!esc) {
+        FreeChatImages(b64s, task->msgCount);
+        free(body);
+        return nullptr;
+    }
     size_t off = 0;
     off += static_cast<size_t>(snprintf(body + off, bodyNeed - off,
                                         "{\"model\":\"%s\"", task->model));
@@ -531,19 +698,42 @@ char* BuildChatBody(ChatTask* task, const char* extraForLastUser, bool withSearc
             size_t need = strlen(text) + strlen(extraForLastUser) + 8;
             char* combined = static_cast<char*>(malloc(need));
             if (!combined) {
+                FreeChatImages(b64s, task->msgCount);
+                free(esc);
                 free(body);
                 return nullptr;
             }
             snprintf(combined, need, "%s\n\n%s", text, extraForLastUser);
-            JsonEscapeInto(combined, esc, sizeof(esc));
+            JsonEscapeInto(combined, esc, escCap);
             free(combined);
         } else {
-            JsonEscapeInto(text, esc, sizeof(esc));
+            JsonEscapeInto(text, esc, escCap);
         }
-        off += static_cast<size_t>(snprintf(body + off, bodyNeed - off,
-                                            "%s{\"role\":\"%s\",\"content\":\"%s\"}",
-                                            i ? "," : "", role, esc));
+        if (b64s[i]) {
+            // content 改成数组: [{type:text},{type:image_url}] —— Flash 自己看图,
+            // 观察回环因此不再需要单独的识图请求(v0.6.0). 现在每条消息各挂各的图.
+            const char* b64 = b64s[i];
+            const size_t b64Len = strlen(b64);
+            off += static_cast<size_t>(snprintf(body + off, bodyNeed - off,
+                                                "%s{\"role\":\"%s\",\"content\":["
+                                                "{\"type\":\"text\",\"text\":\"%s\"},"
+                                                "{\"type\":\"image_url\",\"image_url\":"
+                                                "{\"url\":\"data:%s;base64,",
+                                                i ? "," : "", role, esc,
+                                                ImageMimeFromPath(MessageImage(task, i))));
+            if (off + b64Len + 64 < bodyNeed) {
+                memcpy(body + off, b64, b64Len);
+                off += b64Len;
+            }
+            off += static_cast<size_t>(snprintf(body + off, bodyNeed - off,
+                                                "\",\"detail\":\"high\"}}]}"));
+        } else {
+            off += static_cast<size_t>(snprintf(body + off, bodyNeed - off,
+                                                "%s{\"role\":\"%s\",\"content\":\"%s\"}",
+                                                i ? "," : "", role, esc));
+        }
     }
+    FreeChatImages(b64s, task->msgCount);   // 已写进 body, 此处释放
     if (withSearch) {
         // 2026-11-14: 官方联网工具. 开思考时官方做"深度思考搜索"(模型会多轮检索/开网页);
         // 同时声明 deepseek_read_url: 玩家把链接打在聊天框里时, 服务端会抓那一页的正文
@@ -560,6 +750,7 @@ char* BuildChatBody(ChatTask* task, const char* extraForLastUser, bool withSearc
     off += static_cast<size_t>(snprintf(body + off, bodyNeed - off,
                                         withSearch ? ",\"stream\":false,\"max_tokens\":4096}"
                                                    : "],\"stream\":false,\"max_tokens\":4096}"));
+    free(esc);   // v0.6.0: 转义缓冲改成堆分配, 用完释放
     return body;
 }
 // HTTP 状态码 -> 失败文案
@@ -804,10 +995,21 @@ int ParseChatReply(const char* resp, size_t respLen, bool search) {
         const int markupOnly = SanitizeReplyText(g_ChatReply, sizeof(g_ChatReply));
         // 思考开关诊断: 服务端若真的返回了思考内容, 说明思考没有被关掉;
         // 没有 reasoning_content 则思考确实关闭, 用户感知的"停顿"只是普通延迟
-        char reas[1024];
-        if (ExtractField(resp, "reasoning_content", reas, sizeof(reas)) && reas[0]) {
-            ConsoleMsg("P2DS: reply has reasoning_content (%d chars) - server still thinks!\n",
-                       static_cast<int>(strlen(reas)));
+        // 2026-11-14 临时排查(用户要求: 把"内心对白"打到控制台自己判断): 以前
+        // 只打长度, 现在把推理原文**整段**打出来(堆 24KB, 不再用 1KB 栈缓冲);
+        // 没有推理内容时一条都不打(thinking=0 不该刷屏). 排查完可降回只打长度
+        {
+            const size_t reasCap = 24u * 1024u;
+            char* reas = static_cast<char*>(malloc(reasCap));
+            if (reas) {
+                reas[0] = 0;
+                if (ExtractField(resp, "reasoning_content", reas, reasCap) && reas[0]) {
+                    ConsoleMsg("P2DS: [mind] reasoning (%d chars, server still thinks):\n"
+                               "%s\n--- end reasoning ---\n",
+                               static_cast<int>(strlen(reas)), reas);
+                }
+                free(reas);
+            }
         }
         // (2026-08-29: "no reasoning_content (thinking really off)" 成功路径不再打——
         // thinking=0 时每轮一条纯噪音; 只有"关不掉"才打, 见上)
@@ -843,6 +1045,36 @@ int ParseChatReply(const char* resp, size_t respLen, bool search) {
     return 0;
 }
 
+// 服务端偶发错误: HTTP 200 但 body 是错误对象(没有 choices). 实测原文:
+//   {"error":{"message":"The model failed to generate a complete response. Please retry.",
+//             "type":"internal_error","code":"internal_error"}, "usage":{...}}
+// 以前这种响应落到 ParseChatReply 失败 -> 整轮判失败(玩家白问一次, 得自己重发).
+// 这里只做一次廉价的键检测: 有 choices 就当正常响应.
+bool ReplyHasChoices(const char* resp, size_t len) {
+    if (!resp || len < 8) return false;
+    return strstr(resp, "\"choices\"") != nullptr;
+}
+
+// 取错误对象里的 message(只用于控制台诊断, 取不到给空串)
+void ReplyErrorMessage(const char* resp, char* out, size_t cap) {
+    if (!out || cap == 0) return;
+    out[0] = 0;
+    if (!resp) return;
+    const char* k = strstr(resp, "\"message\"");
+    if (!k) return;
+    k += 9;
+    while (*k == 0x3a || *k == 32 || *k == 9) ++k;      // 跳过冒号/空格/制表
+    if (*k != 0x22) return;                              // 不是字符串值
+    ++k;
+    size_t j = 0;
+    while (*k && *k != 0x22 && j + 1 < cap) {
+        if (*k == 0x5c) ++k;      // 跳过 JSON 转义符本身
+        if (!*k) break;
+        out[j++] = *k++;
+    }
+    out[j] = 0;
+}
+
 // 去掉轻量 Markdown 标记(游戏内纯文本渲染, **/##/表格竖线等会原样显示很丑):
 // 就地移除行首 # 系列与 ** 加粗标记
 void StripMarkdownLight(char* s) {
@@ -871,10 +1103,14 @@ void StripMarkdownLight(char* s) {
 }
 
 unsigned __stdcall ChatThread(void* param) {
+    p2dscrash::SetThreadTag("net-chat");
+    p2dscrash::SetStage("ChatThread: chat request");
+    p2dscrash::Note("chat request start");
     ChatTask* task = static_cast<ChatTask*>(param);
 
     if (!LoadWinHttp()) {
         ChatFail("WinHTTP unavailable (winhttp.dll failed to load)");
+        free(task->images);
         free(task->texts);
         free(task);
         return 0;
@@ -883,6 +1119,7 @@ unsigned __stdcall ChatThread(void* param) {
     void* hSession = g_Api.Open(L"P2DS/1.0", 0, nullptr, nullptr, 0);
     if (!hSession) {
         ChatFail("Failed to init HTTP session");
+        free(task->images);
         free(task->texts);
         free(task);
         return 0;
@@ -893,8 +1130,8 @@ unsigned __stdcall ChatThread(void* param) {
     if (!hConn) {
         ChatFail("Cannot connect to api.deepseek.com");
         g_Api.CloseHandleFn(hSession);
+        free(task->images);
         free(task->texts);
-        free(task);
         return 0;
     }
 
@@ -906,8 +1143,16 @@ unsigned __stdcall ChatThread(void* param) {
     // (旧实现走 /responses 的 SSE, 只能在拼接好的文本里就近找 url, 常常 0 来源, 已删).
     // 思考开关仍是 thinking.type: 开思考 = 官方"深度思考搜索"(模型会多轮检索/开网页),
     // 关思考 = 普通联网搜索(模型自己决定搜不搜, 回答里带 url_citation 引用).
-    ConsoleMsg("P2DS: request model=%s thinking=%d search=%d msgs=%d\n",
-               task->model, task->thinking ? 1 : 0, task->search ? 1 : 0, task->msgCount);
+    const int nImg = CountChatImages(task);
+    ConsoleMsg("P2DS: request model=%s thinking=%d search=%d msgs=%d images=%d\n",
+               task->model, task->thinking ? 1 : 0, task->search ? 1 : 0, task->msgCount, nImg);
+    for (int mi = 0; mi < task->msgCount; ++mi) {
+        const char* im = MessageImage(task, mi);
+        if (im[0]) {
+            ConsoleMsg("P2DS: request image #%d attached: %s (single-hop vision, no extra API call)\n",
+                       mi, im);
+        }
+    }
     if (task->search) {
         ConsoleMsg("P2DS: search on - tools:[deepseek_web_search, deepseek_read_url]%s\n",
                    task->thinking ? " + thinking (deep search)" : "");
@@ -917,28 +1162,77 @@ unsigned __stdcall ChatThread(void* param) {
     char* resp = static_cast<char*>(malloc(kChatRespCap));
     size_t respLen = 0;
     int status = 0;
+    int msSend = 0, msFirst = 0, msBody = 0;   // 第九十轮: PostJson 回填的分段耗时, 打印在"请求结束"那行
     if (!resp) {
         ChatFail("Out of memory allocating response buffer");
         goto done;
     }
     {
-        char* body = BuildChatBody(task, nullptr, task->search);
-        if (!body) {
-            ChatFail("Out of memory building chat request");
-            goto done;
-        }
-        status = PostJson(hConn, L"/chat/completions", task->key, body, resp, kChatRespCap, &respLen);
-        free(body);
-        // 2026-11-14: 整条回复只有工具调用标记(DSML)时重发一次(仅一次), 多半就正常了
-        int parsed = (status == 200) ? ParseChatReply(resp, respLen, task->search) : 0;
-        if (status == 200 && parsed == 2) {
-            ConsoleMsg("P2DS: reply was tool-call markup only - retrying once\n");
-            body = BuildChatBody(task, nullptr, task->search);
-            if (body) {
-                status = PostJson(hConn, L"/chat/completions", task->key, body, resp, kChatRespCap, &respLen);
-                free(body);
-                parsed = (status == 200) ? ParseChatReply(resp, respLen, task->search) : 0;
+        // v0.6.0 (2026-11-14): 服务端偶发 internal_error 时自动重发.
+        // 实测(用户日志): HTTP 200 但 body 是错误对象, 没有 choices ——
+        //   {"error":{"message":"The model failed to generate a complete response...",
+        //             "code":"internal_error"}, ...}
+        // 以前这种情况落到"解析失败"直接判整轮失败(玩家白问一次, 得自己重发);
+        // 现在退避 1s / 2s 共重发 2 次; 玩家按 Stop/Clear(g_ChatCancelSeq 变了)就收手.
+        const LONG cancelSeq = g_ChatCancelSeq;
+        const int  kMaxServerRetries = 2;
+        int attempt = 0;
+        int parsed = 0;
+        for (;;) {
+            char* body = BuildChatBody(task, nullptr, task->search);
+            if (!body) {
+                ChatFail("Out of memory building chat request");
+                goto done;
             }
+            status = PostJson(hConn, L"/chat/completions", task->key, body, resp,
+                              kChatRespCap, &respLen, &msSend, &msFirst, &msBody);
+            free(body);
+            // v0.6.0: 挂图请求被服务端拒绝(400/413/422, 例如模型不支持图像或图太大)时,
+            // 去掉图片**重建请求**再发一次 —— 自动游玩不能因为"这张图没挂上"整轮失败
+            // 退出. (旧实现 free(body) 之后还拿同一个指针重发: 悬垂 + 二次 free)
+            if (nImg > 0 && (status == 400 || status == 413 || status == 422)) {
+                ConsoleMsg("P2DS: WARNING: image request rejected (HTTP %d), retrying without images\n",
+                           status);
+                task->noImages = true;
+                body = BuildChatBody(task, nullptr, task->search);
+                if (body) {
+                    status = PostJson(hConn, L"/chat/completions", task->key, body, resp,
+                                      kChatRespCap, &respLen, &msSend, &msFirst, &msBody);
+                    free(body);
+                }
+            }
+            // 服务端错误(HTTP 200 但没有 choices): 退避后重发, 最多 2 次
+            if (status == 200 && !ReplyHasChoices(resp, respLen) && attempt < kMaxServerRetries) {
+                char emsg[240];
+                ReplyErrorMessage(resp, emsg, sizeof(emsg));
+                ++attempt;
+                const unsigned long waitMs = (attempt == 1) ? 1000u : 2000u;
+                ConsoleMsg("P2DS: server error (no choices) - retry %d/%d in %lu ms: %s\n",
+                           attempt, kMaxServerRetries, waitMs, emsg[0] ? emsg : "(no message)");
+                if (g_ChatCancelSeq != cancelSeq) {
+                    ChatFail("Cancelled by user during retry");
+                    goto done;
+                }
+                Sleep(waitMs);
+                if (g_ChatCancelSeq != cancelSeq) {
+                    ChatFail("Cancelled by user during retry");
+                    goto done;
+                }
+                continue;
+            }
+            // 2026-11-14: 整条回复只有工具调用标记(DSML)时重发一次(仅一次), 多半就正常了
+            parsed = (status == 200) ? ParseChatReply(resp, respLen, task->search) : 0;
+            if (status == 200 && parsed == 2) {
+                ConsoleMsg("P2DS: reply was tool-call markup only - retrying once\n");
+                body = BuildChatBody(task, nullptr, task->search);
+                if (body) {
+                    status = PostJson(hConn, L"/chat/completions", task->key, body, resp,
+                                      kChatRespCap, &respLen, &msSend, &msFirst, &msBody);
+                    free(body);
+                    parsed = (status == 200) ? ParseChatReply(resp, respLen, task->search) : 0;
+                }
+            }
+            break;
         }
         if (status == 200) {
             if (parsed != 0) {
@@ -960,11 +1254,14 @@ unsigned __stdcall ChatThread(void* param) {
     }
 
 done:
-    ConsoleMsg("P2DS: chat request finished (%lu ms total, state=%d)\n",
-               GetTickCount() - tStart, static_cast<int>(g_ChatState));
+    ConsoleMsg("P2DS: chat request finished (%lu ms total = send %d + first byte %d + body %d; "
+               "resp %d B, state=%d)\n",
+               GetTickCount() - tStart, msSend, msFirst, msBody,
+               static_cast<int>(respLen), static_cast<int>(g_ChatState));
     free(resp);
     g_Api.CloseHandleFn(hConn);
     g_Api.CloseHandleFn(hSession);
+    free(task->images);
     free(task->texts);
     free(task);
     return 0;
@@ -1075,6 +1372,8 @@ int VisionPost(void* hConn, const char* key, const char* body,
 }
 
 unsigned __stdcall VisionThread(void* param) {
+    p2dscrash::SetThreadTag("net-vision");
+    p2dscrash::SetStage("VisionThread: describe image");
     VisionTask* task = static_cast<VisionTask*>(param);
     if (!LoadWinHttp()) {
         VisionFail("WinHTTP unavailable (winhttp.dll failed to load)");
@@ -1381,6 +1680,8 @@ int FetchPost(void* hConn, const char* key, const char* body,
 }
 
 unsigned __stdcall FetchThread(void* param) {
+    p2dscrash::SetThreadTag("net-fetch");
+    p2dscrash::SetStage("FetchThread: read url");
     FetchTask* task = static_cast<FetchTask*>(param);
     g_FetchTitle[0] = 0;
     g_FetchBody[0] = 0;
@@ -1602,7 +1903,8 @@ const char* GetTestMessage() {
 
 bool StartChatRequest(const char* key, const char* model,
                       bool thinking, bool search,
-                      const ChatMessage* messages, int messageCount) {
+                      const ChatMessage* messages, int messageCount,
+                      const char* imagePath) {
     if (messageCount <= 0 || messageCount > 120 || !messages) return false;
     if (InterlockedCompareExchange(&g_ChatState, 1, 0) != 0) return false;   // 已有请求在跑
     g_ChatReply[0] = 0;
@@ -1620,6 +1922,10 @@ bool StartChatRequest(const char* key, const char* model,
              (model && model[0]) ? model : "deepseek-flash");
     task->thinking = thinking;
     task->search = search;
+    // v0.6.0 单跳看图: 记住要挂的图片路径(空串 = 纯文本请求). 真正读文件 +
+    // base64 编码在工作线程的 BuildChatBody 里做, 这里只存路径, 不阻塞调用方.
+    snprintf(task->imagePath, sizeof(task->imagePath), "%s",
+             (imagePath && imagePath[0]) ? imagePath : "");
 
     // 消息文本拼接成一段连续缓冲(线程里再按 \0 切分)
     size_t total = 0;
@@ -1643,9 +1949,40 @@ bool StartChatRequest(const char* key, const char* model,
     }
     task->msgCount = messageCount;
 
+    // v0.6.0 (2026-11-14, 多帧历史): 每条消息的附图路径也拼成一段连续缓冲(空串 = 不带图).
+    // imagePath 参数是"当前这一帧", 覆盖到最后一条 user 消息上(旧调用点不用改);
+    // 历史帧走 ChatMessage::image. 路径只拷字符串, 读文件/base64 全在工作线程里做.
+    size_t imgTotal = 1;
+    for (int i = 0; i < messageCount; ++i) {
+        imgTotal += strlen(messages[i].image ? messages[i].image : "") + 1;
+    }
+    task->images = static_cast<char*>(malloc(imgTotal));
+    if (!task->images) {
+        free(task->texts);
+        free(task);
+        InterlockedExchange(&g_ChatState, 0);
+        return false;
+    }
+    {
+        int lastUserIdx = -1;
+        for (int i = 0; i < messageCount; ++i) {
+            if (task->roles[i] == 'u') lastUserIdx = i;
+        }
+        char* idst = task->images;
+        for (int i = 0; i < messageCount; ++i) {
+            const char* im = (i == lastUserIdx && imagePath && imagePath[0])
+                             ? imagePath
+                             : (messages[i].image ? messages[i].image : "");
+            const size_t len = strlen(im);
+            memcpy(idst, im, len + 1);
+            idst += len + 1;
+        }
+    }
+
     g_ChatThread = reinterpret_cast<HANDLE>(
         _beginthreadex(nullptr, 0, &ChatThread, task, 0, nullptr));
     if (!g_ChatThread) {
+        free(task->images);
         free(task->texts);
         free(task);
         InterlockedExchange(&g_ChatState, 0);
@@ -1672,6 +2009,7 @@ const char* GetChatReply() {
 // 失败状态结束; 句柄通过 InterlockedExchangePointer 取出, 与工作线程的
 // ChatReqDone 互斥, 只有一个关闭者, 绝不双关
 void CancelChatRequest() {
+    InterlockedIncrement(&g_ChatCancelSeq);   // 让工作线程的自动重试立刻收手
     void* h = InterlockedExchangePointer(&g_ChatActiveReq, nullptr);
     if (h && g_Api.CloseHandleFn) {
         g_Api.CloseHandleFn(h);

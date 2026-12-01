@@ -36,6 +36,10 @@ bool WaitAllThreads(DWORD timeoutMs);
 struct ChatMessage {
     const char* role;   // "system" / "user" / "assistant"
     const char* text;   // UTF-8, 会被拷贝
+    // v0.6.0 (2026-11-14, 多帧历史): 可选附图(本地图片路径, 会被拷贝). 非空时这条消息的
+    // content 变成 [{"type":"text"},{"type":"image_url"}] 数组, 模型自己看图.
+    // 只给 user 消息用(官方: assistant 消息带图会 400). nullptr/"" = 纯文本.
+    const char* image;
 };
 
 // 启动一次对话请求. 所有参数都会被拷贝. 单条路线(2026-11-14 按官方文档改为
@@ -47,10 +51,16 @@ struct ChatMessage {
 //              annotations[].url_citation 精确取(见 P2dsNet.cpp 的 CollectChatSources),
 //              回答末尾自动附 [来源] 列表, 控制台打 P2DS: search sources: N.
 //              开思考 = 官方"深度思考搜索"(多轮检索), 关思考 = 普通联网搜索
+//   imagePath - 可选图片路径(v0.6.0, autoplay 单跳看图): 非空时把这张图以
+//              image_url(data URL) 挂在**最后一条 user 消息**上, 模型自己看图后
+//              直接决策——省掉旧流程"截图 -> 单独识图 API -> 文字描述 -> 决策"
+//              的第二次网络往返。图片读不出来/服务端拒绝(400/413/422)时自动退回
+//              纯文本重发一次, 不会让整轮失败。不支持看图的模型(Pro)不要传。
 // 返回 false 表示已有请求在跑.
 bool StartChatRequest(const char* key, const char* model,
                       bool thinking, bool search,
-                      const ChatMessage* messages, int messageCount);
+                      const ChatMessage* messages, int messageCount,
+                      const char* imagePath = nullptr);
 
 // 轮询对话请求状态: 0=空闲 1=请求中 2=成功 3=失败.
 int PollChatState();

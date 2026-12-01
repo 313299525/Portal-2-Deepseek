@@ -17,6 +17,7 @@ namespace {
 char g_ConvDir[MAX_PATH] = {0};
 Turn g_Turns[P2DS_MAX_TURNS];
 int  g_TurnCount = 0;
+int  g_TurnsDropped = 0;   // 累计被丢出窗口的轮次数(第八十六轮: 关卡描述防丢用)
 
 // 识图模式(2026-08-23): true = 会话文件用 conv_vision_* 前缀, 与普通文本对话隔离
 bool g_VisionMode = false;
@@ -135,6 +136,7 @@ void AddTurnToMemory(const Turn& t) {
     if (g_TurnCount >= P2DS_MAX_TURNS) {
         const int drop = (P2DS_MAX_TURNS > P2DS_DROP_BATCH) ? P2DS_DROP_BATCH
                                                             : (P2DS_MAX_TURNS - 1);
+        g_TurnsDropped += drop;   // 记账: 调用方据此知道自己附过的内容是否已滚出窗口
         memmove(&g_Turns[0], &g_Turns[drop], sizeof(Turn) * (P2DS_MAX_TURNS - drop));
         g_TurnCount = P2DS_MAX_TURNS - drop;
     }
@@ -291,6 +293,7 @@ bool FindNewestSession(char* out, size_t cap) {
 
 bool Init(const char* convDir, bool visionMode, bool autoplayMode, bool forceNew) {
     g_TurnCount = 0;
+    g_TurnsDropped = 0;
     g_HasPending = false;
     g_SessionFile[0] = 0;
     if (!convDir || !convDir[0]) return false;
@@ -307,9 +310,6 @@ bool Init(const char* convDir, bool visionMode, bool autoplayMode, bool forceNew
         snprintf(path, sizeof(path), "%s\\%s", g_ConvDir, name);
         g_TurnCount = LoadSessionFile(path, g_Turns, P2DS_MAX_TURNS);
         snprintf(g_SessionFile, sizeof(g_SessionFile), "%s", name);
-        ConsoleMsg("P2DS: chat history loaded (%s mode, %d turns, session: %s)\n",
-                   autoplayMode ? "autoplay" : (visionMode ? "vision" : "text"),
-                   g_TurnCount, g_SessionFile);
     } else {
         ConsoleMsg("P2DS: no %s chat history yet (new session on first reply)\n",
                    autoplayMode ? "autoplay" : (visionMode ? "vision" : "text"));
@@ -321,18 +321,24 @@ int TurnCount() {
     return g_TurnCount;
 }
 
+int TurnsDropped() {
+    return g_TurnsDropped;
+}
+
 const Turn* GetTurn(int index) {
     if (index < 0 || index >= g_TurnCount) return nullptr;
     return &g_Turns[index];
 }
 
 bool BeginTurn(const char* metaTime, const char* metaLevel, const char* metaPlayer,
-               const char* user) {
+               const char* user, const char* image) {
     memset(&g_Pending, 0, sizeof(g_Pending));
     snprintf(g_Pending.time, sizeof(g_Pending.time), "%s", metaTime ? metaTime : "");
     snprintf(g_Pending.level, sizeof(g_Pending.level), "%s", metaLevel ? metaLevel : "");
     snprintf(g_Pending.player, sizeof(g_Pending.player), "%s", metaPlayer ? metaPlayer : "");
     snprintf(g_Pending.user, sizeof(g_Pending.user), "%s", user ? user : "");
+    // v0.6.0: 记住本轮挂的图(只在内存; 不写会话文件, 见 Turn::image 注释)
+    snprintf(g_Pending.image, sizeof(g_Pending.image), "%s", image ? image : "");
     TruncateInvalidUtf8(g_Pending.user);   // 工具结果可能被上层截断, 防非法 UTF-8 入史(400)
     g_HasPending = true;
     return true;
@@ -376,6 +382,7 @@ void CancelPending() {
 
 void Clear() {
     g_TurnCount = 0;
+    g_TurnsDropped = 0;
     g_HasPending = false;
     g_SessionFile[0] = 0;   // 下次写入开新会话文件; 旧文件保留为存档
 }

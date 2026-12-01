@@ -42,6 +42,54 @@ void BuildLocalMeta(char* out, size_t cap);
 // (主菜单/无本地玩家/坐标获取失败). 与 BuildLocalMeta 同源(GetOnePlayer).
 bool GetLocalPos(float* x, float* y, float* z);
 
+// 仅本地玩家的视角角(第七十三轮, 世界精灵投影用): pitch 在前 / yaw 在后
+// (度, 同 QAngle); 返回 false = 拿不到(主菜单/无本地玩家/引擎 GetViewAngles 没取到).
+bool GetLocalAng(float* pitch, float* yaw);
+
+// 一次遍历同时给出本地玩家的位置与视角角(第八十二轮): GetLocalPos / GetLocalAng
+// 各自都要走一遍 GetOnePlayer(datamap/RecvTable 递归, 单次约 2~4 ms), 而世界精灵
+// 每帧两个都要 -> 每帧两次重遍历, 玩家实测 990 -> 200 fps. 新代码一律调这一个.
+// pos = 3 个 float(x,y,z), ang = 2 个 float(pitch, yaw, 度).
+// 返回 false = 位置或角度有一项拿不到(主菜单/无本地玩家/GetViewAngles 没取到).
+bool GetLocalView(float* pos, float* ang);
+// 本地玩家的眼睛离地高度(第九十四轮, 精灵手工投影用): out[0..2] = m_vecViewOffset,
+// 站立 (0,0,64) / 蹲下 z 约 40. 不在 datamap 里, 走网络表 RecvProp 读, 偏移首次解析后缓存.
+// 返回 false = 拿不到(主菜单/无本地玩家/该 build 网络表里没有这个字段).
+bool GetLocalViewOffset(float* out);
+// 第百二十一轮: 实体指针(世界精灵的实体遮挡用).
+void* GetLocalEntity();
+// 第百三十三轮(玩家 m08419/m08453/m08469): 引擎给的本帧速度(客户端实体 m_vecAbsVelocity),
+// 单位 u/s, 与 sar_hud_velang 显示的同一个量. 偏移不写死: 在 client.dll 的 dataDesc 表里
+// 按名字反查(表项 +0 类型 / +4 名字 / +8 偏移), 首次解析后缓存.
+// 返回 false = 这个 build 里没找到 / 没有本地玩家 / 读到的不是数字(调用方退回自己推速度).
+bool GetLocalVelocity(float* out);
+int   GetPlayerEntities(void** out, int cap);
+// 第百零六轮: 这一刻脚有没有碰到地 —— 1 站地, 0 空中, -1 还不知道(读的是 m_fFlags 的
+// FL_ONGROUND, 与 FL_DUCKING 同一个 int). 空中按蹲不下沉就靠它, 精灵的蹲下曲线也用它闸住.
+int GetLocalOnGround();
+// 第百零三轮: 上面那个高度是从哪条路来的 —— 0 未知 1 m_vecViewOffset(精确)
+// 2 蹲下状态模型(m_bDucked/m_bDucking 推 400/200 ms 曲线) 3 FL_DUCKING 兜底(蹲到底才跳).
+int GetEyeHeightSource();
+// 第百零八轮: 引擎真实的缩放状态(+zoom 是切换语义, 猜按键必错).
+// iFov = 网络字段 m_iFOV(0 = 没缩放, 45 = 缩放中), iFovStart = 过渡起点, fovRate = 过渡秒数
+// (m_Local.m_flFOVRate, 读不到时写 0 = 由调用方用默认值). 返回 false = 读不到.
+bool GetLocalFovState(int* iFov, int* iFovStart, float* fovRate);
+
+// 第百一十一轮: 按关键词把本地玩家 datamap(pred 优先)里字段的**绝对偏移**打到控制台,
+// 用来确认 m_iFOV / m_bDucking 这类字段在这个 build 里到底叫什么、在哪.
+bool DumpPlayerFields(const char* needle);
+
+// 第百零一轮: 坐标快速路径是否就绪 —— m_vecAbsOrigin 的实体偏移缓存好之后,
+// GetLocalPos / GetLocalView 每拍只剩几个 float 的读, 可以每帧采样(精灵的相机位置用).
+// 返回 false 说明每拍仍要整表递归(2~4 ms), 调用方应把采样频率压回 30 Hz 以下.
+bool OriginFastPathReady();
+
+
+// 扫描客户端实体表, 统计类名(诊断用: 确认 ent_create 的实体到底建出来没有).
+// needle 非空时只统计类名含该子串的; out 写入形如 "C_EnvSprite x1, C_World x1".
+// 返回不同类名个数, -1 = 实体表接口不可用.
+int ScanEntityClasses(const char* needle, char* out, size_t cap);
+
 // 关闭: 清空函数指针(插件卸载时调用)
 void Shutdown();
 

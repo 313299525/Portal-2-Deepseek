@@ -26,6 +26,9 @@
 #include "Exports.hpp"
 #include "P2dsUI.hpp"
 #include "Console.hpp"
+#include "P2dsCrash.hpp"
+#include "FileAgent.hpp"
+#include "P2dsUnlock.hpp"
 #include "Version.hpp"
 
 #include <cstdarg>
@@ -82,12 +85,6 @@ public:
     // Load -- 插件被加载时调用一次; 返回 false 引擎会卸载插件
     bool Load(CreateInterfaceFn interfaceFactory,
               CreateInterfaceFn gameServerFactory) override {
-        ConsoleMsg("================================\n");
-        ConsoleMsg("  P2DS (Portal 2 + DeepSeek) ON\n");
-        ConsoleMsg("  Version: " P2DS_VERSION_STR "\n");
-        ConsoleMsg("  Developer: " P2DS_DEV_NAME_ASCII "\n");
-        ConsoleMsg("================================\n");
-
         // 初始化游戏内 UI(右下角按钮 + 弹窗)
         if (!p2dsui::Init(interfaceFactory)) {
             ConsoleMsg("P2DS: WARNING: UI init failed (no button/popup)\n");
@@ -113,6 +110,22 @@ public:
 
     // LevelInit -- 进入新地图时调用
     void LevelInit(char const* pMapName) override {
+        p2dscrash::SetStage("server: LevelInit %s", pMapName ? pMapName : "(null)");
+        p2dscrash::Note("LevelInit: %s", pMapName ? pMapName : "(null)");
+        // 第七十轮: 换关是崩溃高发点 —— 抢回顶层过滤器, 并把换关写进 box.txt 时间线
+        p2dscrash::Mark("LevelInit: %s", pMapName ? pMapName : "(null)");
+        p2dscrash::Rearm();
+        // 第七十一轮: 换关落地, 解锁下一次 map/changelevel
+        p2dsagent::NotifyLevelInit(pMapName);
+        // 第七十二轮: 人数上限补丁可能在插件载入时打不全(server.dll 比插件晚加载), 每进一张图重试一次.
+        // 第七十六轮: 按地图决定目标人数 —— 单人图(非 mp_coop*)保持 1 人, 否则引擎会判成多人模式(不能暂停).
+        p2dsunlock::OnLevelInit(pMapName);
+        // 第七十八轮: 换图后复位世界精灵(旧坐标/旧接口指针全部作废).
+        // 第百五十七轮: 传地图名 —— 同一张图读档不走"坐标作废"那一条.
+        p2dsui::SpriteOnLevelInit(pMapName);
+        // 第百五十八轮(玩家 m01108): 同一张图重进(读档/回菜单再进来)也要让情境的触发计数从头算,
+        // 否则 "进图摆一次坐标" 的情境在第二次进图时不会再跑.
+        p2dsui::SceneOnLevelInit();
         ConsoleMsg("P2DS: map started: %s\n", pMapName);
         snprintf(g_CurMap, sizeof(g_CurMap), "%s", pMapName ? pMapName : "");
         p2dsui::SetGameState(true, true, g_CurMap);
@@ -122,13 +135,25 @@ public:
 
     // GameFrame -- 每帧调用; simulating 表示是否正在模拟游戏(暂停时 false)
     void GameFrame(bool simulating) override {
+        p2dscrash::SetThreadTag("server");
+        p2dscrash::SetStage("GameFrame: PollChat(%s)", simulating ? "sim" : "paused");
         p2dsui::SetGameState(true, simulating, g_CurMap);
         p2dsui::PollChat();   // 每帧轮询 DeepSeek 回复(与绘制路径双路轮询, 幂等)
+        p2dsui::SceneTick(simulating);   // 情境: 条件求值 + 延迟动作, 排进下面那条命令通道
+        // 第七十一轮: 控制台命令在**服务器帧**执行, 不在绘制帧的调用栈里执行.
+        // 玩家实机: 连续两次由 AI 发起的 map, 第二次稳定崩溃 —— 因为换关的拆卸/
+        // 重建被塞进了 EngineVGui::Paint 中间. 这里每帧最多执行一条.
+        p2dsagent::DrainConsoleCmds(1, false);
+        // 第七十六轮: 引擎若在别处把 maxclients 改回去, 这里每帧校准一次(只在值不对时才写).
+        p2dsunlock::Tick();
     }
 
     void LevelShutdown() override {
+        p2dscrash::Note("LevelShutdown: %s", g_CurMap);
+        p2dscrash::SetStage("server: LevelShutdown");
         g_CurMap[0] = 0;
         p2dsui::SetGameState(false, false, nullptr);
+        p2dsunlock::OnLevelShutdown();   // 第百一十五轮: 只记"地图未知", 不动任何数值
     }
 
     void ClientFullyConnect(void* pEdict) override {}
@@ -226,7 +251,9 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD ul_reason_for_call,
     case DLL_PROCESS_ATTACH:
         break;  // 可在此做一次性全局初始化
     case DLL_PROCESS_DETACH:
-        break;  // 可在此做清理
+        // 第百二十六轮: 引擎卸插件时不一定先调 Unload, 这里补一次 vptr 还原.
+        p2dsui::RestoreEngineHooksOnDetach();
+        break;
     case DLL_THREAD_ATTACH:
     case DLL_THREAD_DETACH:
         break;

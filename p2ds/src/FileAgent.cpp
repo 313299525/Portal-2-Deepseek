@@ -1,10 +1,13 @@
 ﻿#include "pch.h"
 #include "FileAgent.hpp"
 #include "Console.hpp"
+#include "P2dsCrash.hpp"
 
+#include <cctype>
 #include <cstdarg>
 #include <cstdio>
 #include <cstring>
+#include <cwchar>
 
 // ============================================================================
 // FileAgent 实现 -- 见 FileAgent.hpp 的协议说明.
@@ -18,7 +21,7 @@ namespace {
 char g_FilesDir[MAX_PATH] = {0};   // p2ds_content\files\    (可读可写沙盒)
 char g_LevelDir[MAX_PATH] = {0};   // p2ds_content\level_description\ (只读)
 char g_ShotDir[MAX_PATH]  = {0};   // p2ds_content\screenshots\    (只读, <<SEE:>> 识图用)
-const size_t kMaxFileSize = 8192;
+const size_t kMaxFileSize = 16384;   // v0.6.0: 8192 -> 16384, 与 P2dsUI 的 P2DS_LEVEL_DESC_MAX 同步
 
 // <<SEE:>> 挂起(2026-08-23): 网络识别是异步的, 这里只登记待读图片;
 // P2dsUI 在 ProcessCommands 返回后取走(TakePendingSee), 启动视觉请求
@@ -35,10 +38,229 @@ FnConsoleExec g_ConsoleExecUnchecked = nullptr;
 FnScreenshotNameProvider g_ShotNameProvider = nullptr;   // 截图实际文件名提供者(2026-08-23)
 const size_t kMaxCmdLen = 512;     // 控制台命令文本长度上限
 
+// ---- 第九十二轮(2026-11-18): <<CMD:>> Windows shell 命令(用户要求, 默认关闭) ----
+// 与 <<C:>>(游戏控制台命令)严格分开: 这是真正的 cmd.exe, stdout/stderr 能收回来.
+// 安全开关 p2ds_allowcmd 默认 0 = 关且**不持久化**(每次载入插件回到关); 只有玩家
+// 自己在控制台能打开——普通模式下 AI 自己发 p2ds_allowcmd 命令会被 DoExec 拒掉.
+const size_t kMaxShellLen  = 900;     // 命令文本上限(行缓冲 1024 减标记前缀)
+const DWORD  kShellTimeout = 15000;   // 单条最长 15 秒, 超时 TerminateProcess
+const size_t kShellOutCap  = 8192;    // 回给模型的输出上限, 超出截断
+bool s_ShellAllowed = false;          // p2ds_allowcmd 的镜像
+bool s_ShellDevMode = false;          // p2ds_devmode 的镜像(开发者模式不拦破坏性命令)
+// 2026-11-30 玩家要求: 电源类(shutdown / SetSuspendState)与 quit/exit/restart
+// 普通模式也能用, 但**本局第一次只警告不执行** —— 模型必须再发一次同样的命令
+// 才算确认; 开发者模式不警告, 直接放行. 两个标志各自独立, 每局(每进程)各一次.
+bool s_PowerWarned = false;           // 已为电源类命令警告过一次
+bool s_QuitWarned  = false;           // 已为 quit/exit/restart 警告过一次
+
+// 子串查找, 只折叠 ASCII 大小写(命令文本基本是 ASCII)
+bool ContainsNoCase(const char* hay, const char* needle) {
+    if (!hay || !needle || !needle[0]) return false;
+    const size_t n = strlen(needle);
+    for (const char* p = hay; *p; ++p) {
+        size_t i = 0;
+        while (i < n && p[i] &&
+               tolower(static_cast<unsigned char>(p[i])) ==
+               tolower(static_cast<unsigned char>(needle[i]))) {
+            ++i;
+        }
+        if (i == n) return true;
+    }
+    return false;
+}
+
+// 普通模式下的破坏性命令拦截(2026-11-30 收紧词表与边界): 只挡最典型的不可逆
+// 操作. 匹配规则是"词边界": 命中词前面必须是开头或空白 / 斜杠 / 管道 / 分号 /
+// 引号 / 等号之类, 后面必须是结尾或同类分隔符 —— 这样 `del a.txt` / `rm -rf d`
+// 都能拦, 而 `model.txt` 里的 del、`formatting` 里的 format 不会误伤.
+// 这是保险丝不是沙盒 —— 绕过方式很多(脚本文件、cmd /c 嵌套、rename 后再删),
+// 真正的边界是 p2ds_allowcmd 这个开关本身(用户确认: 普通模式严格拦, 开发者模式
+// 不拦). 命中返回短语, 未命中返回 nullptr.
+bool IsCmdBoundary(char c) {
+    return c == 0 || c == ' ' || c == '\t' || c == '/' || c == '&' ||
+           c == '|' || c == ';' || c == '"' || c == '(' || c == ')' || c == '.' ||
+           c == '>' || c == '<' || c == '=' || c == ',' || c == ':' ||
+           c == '*' || c == '?';
+}
+
+const char* DestructiveWord(const char* cmd, bool skipPowerWords) {
+    static const char* kWords[] = {
+        "format", "diskpart", "bcdedit", "vssadmin", "shutdown", "wevtutil",
+        "cipher", "deltree", "del", "erase", "rd", "rmdir", "rm", "move",
+        "mklink", "attrib", "ren", "rename",
+        "reg delete", "reg add", "reg import", "regedit",
+        "net user", "net localgroup", "net stop", "net share",
+        "sc delete", "sc stop", "sc config", "sc create",
+        "taskkill", "takeown", "icacls", "cacls", "subst",
+        "powershell", "pwsh", "wmic", "schtasks", "netsh", "mshta", "rundll32",
+    };
+    char lower[1200];
+    snprintf(lower, sizeof(lower), "%s", cmd ? cmd : "");
+    for (char* q = lower; *q; ++q) {
+        *q = static_cast<char>(tolower(static_cast<unsigned char>(*q)));
+    }
+    for (size_t i = 0; i < sizeof(kWords) / sizeof(kWords[0]); ++i) {
+        const char* w = kWords[i];
+        if (skipPowerWords && (strcmp(w, "shutdown") == 0 || strcmp(w, "rundll32") == 0)) {
+            continue;                    // 电源类另走 IsPowerCmd 的"警告一轮"通道
+        }
+        const size_t n = strlen(w);
+        const char* p = lower;
+        while ((p = strstr(p, w)) != nullptr) {
+            const bool leftOk = (p == lower) || IsCmdBoundary(p[-1]);
+            const bool rightOk = IsCmdBoundary(p[n]);
+            if (leftOk && rightOk) {
+                return w;
+            }
+            ++p;
+        }
+    }
+    return nullptr;
+}
+
+
+// 电源类命令: 任何 shutdown 写法(关机 /s、重启 /r、注销 /l、休眠 /h)或
+// rundll32 powrprof.dll,SetSuspendState(睡眠). 只认这两个来源, 别的写法照旧按
+// 破坏性词处理. 2026-11-30 玩家要求: 这类命令不开开发者模式也能用, 但本局第一次
+// 只警告不执行, 模型再发一次才执行.
+bool IsPowerCmd(const char* cmd) {
+    char lower[1200];
+    snprintf(lower, sizeof(lower), "%s", cmd ? cmd : "");
+    for (char* q = lower; *q; ++q) {
+        *q = static_cast<char>(tolower(static_cast<unsigned char>(*q)));
+    }
+    const char* w = "shutdown";
+    const size_t n = strlen(w);
+    const char* p = lower;
+    while ((p = strstr(p, w)) != nullptr) {
+        const bool leftOk = (p == lower) || IsCmdBoundary(p[-1]);
+        const bool rightOk = IsCmdBoundary(p[n]);
+        if (leftOk && rightOk) {
+            return true;
+        }
+        ++p;
+    }
+    if (strstr(lower, "setsuspendstate") != nullptr &&
+        strstr(lower, "rundll32") != nullptr) {
+        return true;
+    }
+    return false;
+}
+
+// 游戏目录(portal2.exe 所在) = shell 命令的默认工作目录
+void GetGameDir(char* outDir, size_t cap) {
+    outDir[0] = 0;
+    char exe[MAX_PATH] = {0};
+    if (!GetModuleFileNameA(nullptr, exe, MAX_PATH)) return;
+    char* slash = strrchr(exe, '\\');
+    if (slash) *slash = 0;
+    snprintf(outDir, cap, "%s", exe);
+}
+
+// CRLF->LF, 丢控制字符, 非法 UTF-8 字节换成 '?': 输出要进对话历史, 必须是合法
+// UTF-8, 否则整条请求会被服务端 400(chcp 65001 也挡不住少数工具写 GBK)
+void SanitizeShellText(char* s) {
+    char* w = s;
+    for (char* r = s; *r; ++r) {
+        const unsigned char c = static_cast<unsigned char>(*r);
+        if (c == '\r') continue;
+        if (c < 0x20 && c != '\n' && c != '\t') continue;
+        *w++ = *r;
+    }
+    *w = 0;
+
+    char* w2 = s;
+    const unsigned char* r = reinterpret_cast<const unsigned char*>(s);
+    while (*r) {
+        int extra = 0;
+        if (*r < 0x80) extra = 0;
+        else if ((*r & 0xE0) == 0xC0) extra = 1;
+        else if ((*r & 0xF0) == 0xE0) extra = 2;
+        else if ((*r & 0xF8) == 0xF0) extra = 3;
+        else { *w2++ = '?'; ++r; continue; }
+        bool ok = true;
+        for (int i = 1; i <= extra; ++i) {
+            if ((r[i] & 0xC0) != 0x80) { ok = false; break; }
+        }
+        if (!ok) { *w2++ = '?'; ++r; continue; }
+        for (int i = 0; i <= extra; ++i) *w2++ = static_cast<char>(r[i]);
+        r += extra + 1;
+    }
+    *w2 = 0;
+}
+
 // 上一条已执行的控制台命令(跨轮记忆): 模型看不到命令文字输出, 会倾向"重复执行
 // 确认效果"(2026-08-22 用户实测: 一次任务连发三条命令/重复执行). 检测到与上一条
 // 完全相同的命令时, 在结果反馈里追加警告, 打断这种循环. Init 时清空.
 char s_LastExecCmd[kMaxCmdLen + 1] = {0};
+
+// ---- 第七十一轮(2026-11-15): 控制台命令改由服务器帧执行 ----
+// 实机证据(p2ds_content\crash\last_notes.txt):
+//   [179943.718] t21336 paint  exec console: map bgmap
+//   [179952.453] t21336 paint  exec console: map sp_a1_intro2
+// 两条换关命令都是在**渲染 hook(EngineVGui::Paint)的调用栈里**直接执行掉的:
+// IVEngineClient::ExecuteClientCmd 会在调用者线程就地 Cbuf_Execute, 于是换关的
+// 拆卸/重建被塞进了绘制帧中间. 第一次侥幸过去, 第二次换关稳定崩溃(玩家实机).
+// 现在 DoExec 只入队, 由 p2ds.cpp 的 GameFrame(服务器帧)取出执行; 另有一条兜底:
+// 排队超过 5 秒还没被服务器帧取走(主菜单/暂停时服务器帧不走), 渲染帧代为执行.
+const int   kQueueSlots        = 8;
+const DWORD kStaleMs           = 5000;     // 排队超时 -> 渲染帧兜底执行
+const DWORD kLevelChangeHoldMs = 30000;    // 换关保守等待, 超过就允许再发
+struct CmdSlot {
+    char  text[kMaxCmdLen + 1];
+    DWORD tick;
+    bool  used;
+};
+CmdSlot s_Queue[kQueueSlots];
+SRWLOCK s_QueueLock = SRWLOCK_INIT;
+bool    s_LevelPending = false;            // 有一条换关命令在飞
+DWORD   s_LevelPendingTick = 0;
+
+// 真正执行一条引擎命令(只能在引擎线程: 服务器帧, 或渲染帧兜底)
+void ExecNow(const char* cmd) {
+    if (!g_EngineClient || !g_ConsoleExecUnchecked) return;
+    p2dscrash::SetStage("agent exec: %s", cmd);
+    p2dscrash::Note("exec console: %s", cmd);
+    ConsoleMsg("P2DS: agent exec on %s thread: %s\n",
+               p2dscrash::ThreadTag(), cmd);
+    g_ConsoleExecUnchecked(g_EngineClient, cmd);
+}
+
+// 是不是换关类命令(map / changelevel / changelevel2)
+bool IsLevelChangeCmd(const char* cmd) {
+    const char* p = cmd;
+    while (*p == 0x20 || *p == 0x09) ++p;
+    static const char* kNames[] = {"map", "changelevel2", "changelevel"};
+    for (size_t i = 0; i < sizeof(kNames) / sizeof(kNames[0]); ++i) {
+        const size_t len = strlen(kNames[i]);
+        if (strncmp(p, kNames[i], len) == 0 &&
+            (p[len] == 0 || p[len] == 0x20 || p[len] == 0x09)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// 换关串行化: 上一次换关还没落地就不许再发(收到 LevelInit 才解锁, 30 秒兜底)
+bool BeginLevelChange() {
+    bool ok = false;
+    AcquireSRWLockExclusive(&s_QueueLock);
+    const DWORD now = GetTickCount();
+    if (!s_LevelPending || (now - s_LevelPendingTick) >= kLevelChangeHoldMs) {
+        s_LevelPending = true;
+        s_LevelPendingTick = now;
+        ok = true;
+    }
+    ReleaseSRWLockExclusive(&s_QueueLock);
+    return ok;
+}
+
+// 换关落地(或放弃): 解锁下一次换关
+void ClearLevelChange() {
+    AcquireSRWLockExclusive(&s_QueueLock);
+    s_LevelPending = false;
+    ReleaseSRWLockExclusive(&s_QueueLock);
+}
 
 // 截断到最后一个合法 UTF-8 字符边界: 文件读满/结果拼满时截断点可能落在
 // 多字节字符中间, 非法 UTF-8 若进入历史会随请求发回服务端导致 HTTP 400
@@ -264,17 +486,60 @@ bool DoExec(const char* cmd, char* result, size_t cap) {
         return false;
     }
     if (IsDangerousCmd(cmd)) {
-        AppendResult(result, cap, "[执行失败] 危险命令已拒绝: %s\n", cmd);
+        // 2026-11-30 玩家要求: 普通模式也能退游戏, 但本局第一次只警告不执行 ——
+        // 模型必须再发一次同样的命令才算确认; 开发者模式(p2ds_devmode 1)不警告.
+        if (!s_ShellDevMode && !s_QuitWarned) {
+            s_QuitWarned = true;
+            AppendResult(result, cap,
+                         "[警告] 这条命令会退出游戏或重开(quit/exit/restart), 普通模式"
+                         "第一次只警告不执行. 确实要继续, 请再发一次同样的命令 —— "
+                         "本局只警告这一次.\n");
+            ConsoleMsg("P2DS: WARNING: agent asked to quit the game (%s) - refused once, "
+                       "resend the same command to confirm\n", cmd);
+            return false;
+        }
+        if (!s_ShellDevMode) {
+            ConsoleMsg("P2DS: agent quit command allowed (already warned this session): %s\n", cmd);
+        }
+    }
+    // 2026-11-18(第九十二轮): 安全开关只有玩家自己能开. 普通模式下拒绝任何
+    // 试图改 p2ds_allowcmd 的控制台命令——AI 想用 shell 必须请玩家自己开.
+    // 开发者模式例外(用户要求): 那里放行, 由系统提示词约束.
+    if (!s_ShellDevMode && ContainsNoCase(cmd, "p2ds_allowcmd")) {
+        AppendResult(result, cap,
+                     "[已拒绝] 安全开关 p2ds_allowcmd 只能由玩家自己在控制台打开"
+                     "(开发者模式除外), 这条命令没有执行.\n");
+        ConsoleMsg("P2DS: agent refused self-opening allowcmd: %s\n", cmd);
         return false;
     }
     if (!g_EngineClient || !g_ConsoleExecUnchecked) {
         AppendResult(result, cap, "[执行失败] 控制台执行器未注入(引擎客户端不可用)\n");
         return false;
     }
-    // 优先 ExecuteClientCmd(无 FCVAR_CLIENTCMD_CAN_EXECUTE 检查, 与玩家输入
-    // 同路径): map/changelevel 等受保护命令可执行; ClientCmd 路径会拦截它们
-    // ("FCVAR_CLIENTCMD_CAN_EXECUTE prevented running command: map").
-    g_ConsoleExecUnchecked(g_EngineClient, cmd);
+    // 第七十一轮: 插件自己的 p2ds_* 命令就地执行(不碰关卡状态, 而且
+    // p2ds_screenshot 需要在结果里带回**这次**的真实文件名); 其余引擎命令
+    // (含 map/changelevel)一律入队, 交给服务器帧 —— 见文件头 s_Queue 那段.
+    const bool isLevelChange = IsLevelChangeCmd(cmd);
+    if (strncmp(cmd, "p2ds_", 5) == 0) {
+        ExecNow(cmd);
+    } else {
+        if (isLevelChange && !BeginLevelChange()) {
+            AppendResult(result, cap,
+                         "[已拒绝] 上一次换关还没完成(游戏还在加载上一个地图). "
+                         "换关期间再发 map/changelevel 会让游戏崩溃; 等控制台出现 "
+                         "P2DS: map started: <地图> 之后再继续.\n");
+            ConsoleMsg("P2DS: agent map refused (previous level change still in flight)\n");
+            return false;
+        }
+        if (!QueueConsoleCmd(cmd)) {
+            if (isLevelChange) ClearLevelChange();
+            AppendResult(result, cap,
+                         "[执行失败] 命令队列已满(%d 条), 等引擎执行完再试\n",
+                         kQueueSlots);
+            ConsoleMsg("P2DS: WARNING: agent cmd queue full, dropped: %s\n", cmd);
+            return false;
+        }
+    }
     bool repeated = (s_LastExecCmd[0] != 0 && strcmp(s_LastExecCmd, cmd) == 0);
     snprintf(s_LastExecCmd, sizeof(s_LastExecCmd), "%s", cmd);
     AppendResult(result, cap, "[已执行控制台命令] %s\n", cmd);
@@ -298,8 +563,290 @@ bool DoExec(const char* cmd, char* result, size_t cap) {
     return true;
 }
 
+// cmd 的输出编码跟着控制台代码页走: 中文 Windows 上不少内置/外部命令仍写 GBK(936),
+// 而我们把结果当 UTF-8 直接拼进请求, SanitizeShellText 会把每个非 UTF-8 字节换成 '?'
+// (2026-11-30 玩家 m02826 实机: 'version' 不存在的提示变成一串问号). 先验一遍编码,
+// 不合法就按系统 ANSI 代码页转成 UTF-8, 再交给清洗.
+bool IsValidUtf8(const char* s) {
+    const unsigned char* p = reinterpret_cast<const unsigned char*>(s);
+    while (*p) {
+        int extra = 0;
+        if (*p < 0x80) { ++p; continue; }
+        if ((*p & 0xE0) == 0xC0) extra = 1;
+        else if ((*p & 0xF0) == 0xE0) extra = 2;
+        else if ((*p & 0xF8) == 0xF0) extra = 3;
+        else return false;
+        ++p;
+        for (int i = 0; i < extra; ++i, ++p) {
+            if ((*p & 0xC0) != 0x80) return false;
+        }
+    }
+    return true;
+}
+
+bool AnsiToUtf8(const char* in, char* out, size_t cap) {
+    static wchar_t w[kShellOutCap + 1];
+    const int wn = MultiByteToWideChar(GetACP(), 0, in, -1, w,
+                                       static_cast<int>(kShellOutCap + 1));
+    if (wn <= 0) return false;
+    const int n = WideCharToMultiByte(CP_UTF8, 0, w, -1, out, static_cast<int>(cap),
+                                      nullptr, nullptr);
+    return n > 0;
+}
+
+// 执行一条 Windows shell 命令(cmd.exe /c). 只有 p2ds_allowcmd = 1 时才可达.
+// 输出走临时文件而不是管道: 子进程把管道缓冲写满时读端没在读会死锁; 临时文件
+// 最省事, 而且进程被杀之后照样能读出已经写下的内容.
+bool DoShellCmd(const char* cmd, char* result, size_t cap) {
+    if (!cmd || !cmd[0]) {
+        AppendResult(result, cap, "[CMD 失败] 命令为空\n");
+        return false;
+    }
+    if (strlen(cmd) > kMaxShellLen) {
+        AppendResult(result, cap, "[CMD 失败] 命令过长(上限 %d 字符)\n",
+                     static_cast<int>(kMaxShellLen));
+        return false;
+    }
+    if (!s_ShellAllowed) {
+        AppendResult(result, cap,
+                     "[CMD 未开启] 安全开关 p2ds_allowcmd 默认 0(关闭), 玩家没有打开它,"
+                     " 这条命令没有执行. 需要 shell 时请玩家自己在控制台输入"
+                     " p2ds_allowcmd 1; 你自己不能打开它(开发者模式除外).\n");
+        ConsoleMsg("P2DS: <<CMD:>> refused (allowcmd off): %s\n", cmd);
+        return false;
+    }
+    if (!s_ShellDevMode) {
+        const bool power = IsPowerCmd(cmd);
+        // 电源类命令先从破坏性词表里摘出来, 走下面"警告一轮"的通道; 同一条命令里
+        // 若还带别的破坏性词(如 "shutdown /s && del x"), 仍然按破坏性命令拦掉.
+        const char* hit = DestructiveWord(cmd, power);
+        if (hit) {
+            AppendResult(result, cap,
+                         "[CMD 已拦截] 普通模式不允许破坏性命令(命中 \"%s\"). "
+                         "换成只读做法, 或请玩家自己执行; 开发者模式(p2ds_devmode 1)不拦.\n",
+                         hit);
+            ConsoleMsg("P2DS: <<CMD:>> blocked (destructive %s): %s\n", hit, cmd);
+            return false;
+        }
+        if (power && !s_PowerWarned) {
+            s_PowerWarned = true;
+            AppendResult(result, cap,
+                         "[警告] 这条命令会关机 / 睡眠 / 休眠这台电脑(shutdown 或 "
+                         "SetSuspendState), 普通模式第一次只警告不执行. 确实要继续, "
+                         "请再发一次同样的命令 —— 本局只警告这一次.\n");
+            ConsoleMsg("P2DS: WARNING: agent asked to power off/sleep the PC (%s) - "
+                       "refused once, resend the same command to confirm\n", cmd);
+            return false;
+        }
+        if (power) {
+            ConsoleMsg("P2DS: <<CMD:>> power command allowed (already warned this session): %s\n", cmd);
+        }
+    }
+
+    char tmpDir[MAX_PATH] = {0};
+    if (GetTempPathA(MAX_PATH, tmpDir) == 0 || !tmpDir[0]) {
+        AppendResult(result, cap, "[CMD 失败] 取不到临时目录\n");
+        return false;
+    }
+    char outPath[MAX_PATH] = {0};
+    snprintf(outPath, sizeof(outPath), "%sp2ds_cmd_%lu.txt", tmpDir,
+             static_cast<unsigned long>(GetCurrentProcessId()));
+
+    SECURITY_ATTRIBUTES sa;
+    ZeroMemory(&sa, sizeof(sa));
+    sa.nLength = sizeof(sa);
+    sa.bInheritHandle = TRUE;
+    const HANDLE hOut = CreateFileA(outPath, GENERIC_WRITE | GENERIC_READ,
+                                    FILE_SHARE_READ, &sa, CREATE_ALWAYS,
+                                    FILE_ATTRIBUTE_NORMAL, nullptr);
+    const HANDLE hNul = CreateFileA("NUL", GENERIC_READ, FILE_SHARE_READ, &sa,
+                                    OPEN_EXISTING, 0, nullptr);
+    if (hOut == INVALID_HANDLE_VALUE) {
+        if (hNul != INVALID_HANDLE_VALUE) CloseHandle(hNul);
+        AppendResult(result, cap, "[CMD 失败] 建不了输出文件(err=%lu)\n", GetLastError());
+        return false;
+    }
+
+    STARTUPINFOW si;   // 宽字符版: 命令文本是 UTF-8, 中文路径不能走 A 版
+    ZeroMemory(&si, sizeof(si));
+    si.cb = sizeof(si);
+    si.dwFlags = STARTF_USESTDHANDLES | STARTF_USESHOWWINDOW;
+    si.wShowWindow = SW_HIDE;
+    si.hStdOutput = hOut;
+    si.hStdError = hOut;
+    si.hStdInput = (hNul != INVALID_HANDLE_VALUE) ? hNul : hOut;
+    PROCESS_INFORMATION pi;
+    ZeroMemory(&pi, sizeof(pi));
+
+    char comspec[MAX_PATH] = {0};
+    if (GetEnvironmentVariableA("ComSpec", comspec, MAX_PATH) == 0) {
+        snprintf(comspec, sizeof(comspec), "cmd.exe");
+    }
+    // 命令文本来自模型, 是 UTF-8. CreateProcessA 的 lpCommandLine 按 ANSI 代码页
+    // 解释, 中文路径会变乱码 -> 统一转宽字符走 CreateProcessW.
+    wchar_t wCmd[1200] = {0};
+    if (MultiByteToWideChar(CP_UTF8, 0, cmd, -1, wCmd,
+                            static_cast<int>(sizeof(wCmd) / sizeof(wCmd[0]))) <= 0) {
+        CloseHandle(hOut);
+        if (hNul != INVALID_HANDLE_VALUE) CloseHandle(hNul);
+        DeleteFileA(outPath);
+        AppendResult(result, cap, "[CMD 失败] 命令文本不是合法 UTF-8\n");
+        return false;
+    }
+    wchar_t wComspec[MAX_PATH] = {0};
+    if (MultiByteToWideChar(CP_ACP, 0, comspec, -1, wComspec,
+                            static_cast<int>(sizeof(wComspec) / sizeof(wComspec[0]))) <= 0) {
+        swprintf(wComspec, MAX_PATH, L"cmd.exe");
+    }
+    // chcp 65001: 让子进程按 UTF-8 输出, 中文才不会变成 GBK 乱码
+    wchar_t wLine[4096] = {0};
+    swprintf(wLine, 4096, L"\"%s\" /c chcp 65001>nul & %s", wComspec, wCmd);
+    char workDir[MAX_PATH] = {0};
+    GetGameDir(workDir, sizeof(workDir));
+    wchar_t wWork[MAX_PATH] = {0};
+    if (workDir[0]) {
+        MultiByteToWideChar(CP_ACP, 0, workDir, -1, wWork,
+                            static_cast<int>(sizeof(wWork) / sizeof(wWork[0])));
+    }
+
+    const DWORD t0 = GetTickCount();
+    const BOOL started = CreateProcessW(
+        nullptr, wLine, nullptr, nullptr, TRUE, CREATE_NO_WINDOW, nullptr,
+        wWork[0] ? wWork : nullptr, &si, &pi);
+    CloseHandle(hOut);
+    if (hNul != INVALID_HANDLE_VALUE) CloseHandle(hNul);
+    if (!started) {
+        const DWORD err = GetLastError();
+        DeleteFileA(outPath);
+        AppendResult(result, cap, "[CMD 失败] 起不了 cmd.exe (err=%lu)\n", err);
+        ConsoleMsg("P2DS: <<CMD:>> CreateProcess failed (%lu): %s\n", err, cmd);
+        return false;
+    }
+    CloseHandle(pi.hThread);
+
+    bool timedOut = false;
+    if (WaitForSingleObject(pi.hProcess, kShellTimeout) == WAIT_TIMEOUT) {
+        timedOut = true;
+        TerminateProcess(pi.hProcess, 1);
+        WaitForSingleObject(pi.hProcess, 2000);
+    }
+    DWORD exitCode = 0;
+    GetExitCodeProcess(pi.hProcess, &exitCode);
+    const DWORD spent = GetTickCount() - t0;
+    CloseHandle(pi.hProcess);
+
+    char outBuf[kShellOutCap + 1] = {0};
+    size_t got = 0;
+    long long total = 0;
+    const HANDLE hIn = CreateFileA(outPath, GENERIC_READ,
+                                   FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
+                                   OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (hIn != INVALID_HANDLE_VALUE) {
+        LARGE_INTEGER size;
+        ZeroMemory(&size, sizeof(size));
+        if (GetFileSizeEx(hIn, &size)) total = static_cast<long long>(size.QuadPart);
+        DWORD gotBytes = 0;
+        if (ReadFile(hIn, outBuf, static_cast<DWORD>(kShellOutCap), &gotBytes, nullptr)) {
+            got = gotBytes;
+        }
+        CloseHandle(hIn);
+    }
+    DeleteFileA(outPath);
+    outBuf[got] = 0;
+    if (got > 0 && !IsValidUtf8(outBuf)) {
+        // 单个汉字 936 -> UTF-8 会长到 3 字节, 所以目标缓冲按两倍留; 结果再按 8 KB 截断.
+        static char conv[kShellOutCap * 2 + 8];
+        if (AnsiToUtf8(outBuf, conv, sizeof(conv))) {
+            snprintf(outBuf, sizeof(outBuf), "%s", conv);
+        }
+    }
+    SanitizeShellText(outBuf);
+
+    if (timedOut) {
+        AppendResult(result, cap,
+                     "[CMD 超时] 超过 %d 秒没有结束, 进程已被强制结束(输出可能不全)\n",
+                     static_cast<int>(kShellTimeout / 1000));
+    } else {
+        AppendResult(result, cap, "[CMD] exit=%lu, %lu ms, 输出 %lld 字节%s\n",
+                     static_cast<unsigned long>(exitCode),
+                     static_cast<unsigned long>(spent), total,
+                     (total > static_cast<long long>(kShellOutCap))
+                         ? " (超 8 KB 已截断)" : "");
+    }
+    AppendResult(result, cap, "$ %s\n", cmd);
+    if (got) {
+        AppendResult(result, cap, "%s\n", outBuf);
+    } else {
+        AppendResult(result, cap, "(没有输出)\n");
+    }
+    ConsoleMsg("P2DS: <<CMD:>> %s (exit=%lu, %lu ms, %d bytes%s)\n", cmd,
+               static_cast<unsigned long>(exitCode),
+               static_cast<unsigned long>(spent), static_cast<int>(got),
+               timedOut ? ", timeout" : "");
+    return !timedOut;
+}
+
 } // namespace
 
+void SetShellPolicy(bool allowed, bool devMode) {
+    s_ShellAllowed = allowed;
+    s_ShellDevMode = devMode;
+}
+
+bool QueueConsoleCmd(const char* cmd) {
+    if (!cmd || !cmd[0]) return false;
+    bool ok = false;
+    AcquireSRWLockExclusive(&s_QueueLock);
+    for (int i = 0; i < kQueueSlots; ++i) {
+        if (s_Queue[i].used) continue;
+        snprintf(s_Queue[i].text, sizeof(s_Queue[i].text), "%s", cmd);
+        s_Queue[i].tick = GetTickCount();
+        s_Queue[i].used = true;
+        ok = true;
+        break;
+    }
+    ReleaseSRWLockExclusive(&s_QueueLock);
+    return ok;
+}
+
+int DrainConsoleCmds(int maxRun, bool onlyStale) {
+    int ran = 0;
+    while (ran < maxRun) {
+        char cmd[kMaxCmdLen + 1] = {0};
+        bool got = false;
+        const DWORD now = GetTickCount();
+        AcquireSRWLockExclusive(&s_QueueLock);
+        for (int i = 0; i < kQueueSlots; ++i) {
+            if (!s_Queue[i].used) continue;
+            if (onlyStale && (now - s_Queue[i].tick) < kStaleMs) continue;
+            snprintf(cmd, sizeof(cmd), "%s", s_Queue[i].text);
+            s_Queue[i].used = false;
+            s_Queue[i].text[0] = 0;
+            got = true;
+            break;
+        }
+        ReleaseSRWLockExclusive(&s_QueueLock);
+        if (!got) break;
+        ExecNow(cmd);
+        ++ran;
+    }
+    return ran;
+}
+
+int PendingConsoleCmdCount() {
+    int n = 0;
+    AcquireSRWLockShared(&s_QueueLock);
+    for (int i = 0; i < kQueueSlots; ++i) {
+        if (s_Queue[i].used) ++n;
+    }
+    ReleaseSRWLockShared(&s_QueueLock);
+    return n;
+}
+
+void NotifyLevelInit(const char* mapName) {
+    (void)mapName;
+    ClearLevelChange();
+}
 bool Init(const char* contentDir) {
     g_FilesDir[0] = 0;
     g_LevelDir[0] = 0;
@@ -339,6 +886,23 @@ void SetConsoleExec(void* engineClient, FnConsoleExec execChecked,
     // (2026-08-22 简洁控制台: 注入成功打印已移除; 双通道状态见 p2ds_ui_status)
 }
 
+// 标记头匹配(v0.6.0, 2026-11-14): 按"去掉前导 < 与 / 之后比较"的方式容忍模型写坏标记.
+// 实测(用户日志)模型输出过 <</C:changelevel bgmap>> —— 多了一个斜杠. 旧实现一律
+// strncmp(line, "<<C:", 4), 对不上就整行当普通文本跳过: 命令没执行, 原文还照原样
+// 显示给玩家(玩家以为图切了, 其实没有). 现在 <</C: / <<<C: / <C: 都认.
+// 返回标记参数起点(模式之后), 不匹配返回 nullptr.
+const char* MatchMarker(const char* line, const char* pat) {
+    if (!line || !pat) return nullptr;
+    const char* p = line;
+    while (*p == 0x3c || *p == 0x2f) ++p;      // 跳过前导 < 与 /
+    const char* q = pat;
+    while (*q == 0x3c || *q == 0x2f) ++q;      // 模式自身的前导 < 一并跳过
+    const size_t n = strlen(q);
+    if (n == 0) return nullptr;
+    if (strncmp(p, q, n) != 0) return nullptr;
+    return p + n;
+}
+
 int ProcessCommands(const char* reply, char* result, size_t cap) {
     result[0] = 0;
     if (!reply) return 0;
@@ -361,41 +925,51 @@ int ProcessCommands(const char* reply, char* result, size_t cap) {
         memcpy(line, reply + lineStart, n);
         line[n] = 0;
 
-        if (strncmp(line, "<<SEE:", 6) == 0) {
+        const char* arg = nullptr;
+        if ((arg = MatchMarker(line, "<<SEE:")) != nullptr) {
             // 识图(2026-08-23): 定位截图并登记挂起, 网络识别异步执行
             char name[80];
-            snprintf(name, sizeof(name), "%s", line + 6);
+            snprintf(name, sizeof(name), "%s", arg);
             size_t nl = strlen(name);
             while (nl > 0 && (name[nl - 1] == '>' || name[nl - 1] == ' ')) name[--nl] = 0;
             DoSee(name, result, cap);
             ++count;
-        } else if (strncmp(line, "<<RL:", 5) == 0) {
+        } else if ((arg = MatchMarker(line, "<<RL:")) != nullptr) {
             // 注意: 必须先匹配 RL 再匹配 R(RL 以 R 为前缀)
             char name[80];
-            snprintf(name, sizeof(name), "%s", line + 5);
+            snprintf(name, sizeof(name), "%s", arg);
             size_t nl = strlen(name);
             while (nl > 0 && (name[nl - 1] == '>' || name[nl - 1] == ' ')) name[--nl] = 0;
             DoReadLevel(name, result, cap);
             ++count;
-        } else if (strncmp(line, "<<R:", 4) == 0) {
+        } else if ((arg = MatchMarker(line, "<<R:")) != nullptr) {
             char name[80];
-            snprintf(name, sizeof(name), "%s", line + 4);
+            snprintf(name, sizeof(name), "%s", arg);
             size_t nl = strlen(name);
             while (nl > 0 && (name[nl - 1] == '>' || name[nl - 1] == ' ')) name[--nl] = 0;
             DoRead(name, result, cap);
             ++count;
-        } else if (strncmp(line, "<<C:", 4) == 0) {
+        } else if ((arg = MatchMarker(line, "<<CMD:")) != nullptr) {
+            // Windows shell 命令(2026-11-18, 第九十二轮): 取到行尾, 剥结尾 >>.
+            // 与 <<C:>> 不冲突(第 4 个字符是 M 不是 :), 但要先匹配免得被 C 抢.
+            char shell[kMaxShellLen + 1];
+            snprintf(shell, sizeof(shell), "%s", arg);
+            size_t sl = strlen(shell);
+            while (sl > 0 && (shell[sl - 1] == '>' || shell[sl - 1] == ' ')) shell[--sl] = 0;
+            DoShellCmd(shell, result, cap);
+            ++count;
+        } else if ((arg = MatchMarker(line, "<<C:")) != nullptr) {
             // 控制台命令: 取 <<C: 之后到行尾的内容, 剥掉结尾的 >>(命令文本本身
             // 的引号/括号/分号/逗号等控制台语法字符全部保留, 原样传给引擎)
             char cmd[kMaxCmdLen + 1];
-            snprintf(cmd, sizeof(cmd), "%s", line + 4);
+            snprintf(cmd, sizeof(cmd), "%s", arg);
             size_t cl = strlen(cmd);
             while (cl > 0 && (cmd[cl - 1] == '>' || cmd[cl - 1] == ' ')) cmd[--cl] = 0;
             DoExec(cmd, result, cap);
             ++count;
-        } else if (strncmp(line, "<<W:", 4) == 0) {
+        } else if ((arg = MatchMarker(line, "<<W:")) != nullptr) {
             char name[80];
-            snprintf(name, sizeof(name), "%s", line + 4);
+            snprintf(name, sizeof(name), "%s", arg);
             size_t nl = strlen(name);
             while (nl > 0 && (name[nl - 1] == '>' || name[nl - 1] == ' ')) name[--nl] = 0;
             // 收集内容直到 <<E>>
@@ -429,6 +1003,19 @@ int ProcessCommands(const char* reply, char* result, size_t cap) {
             }
             ++count;
             if (!closed) break;   // 没找到 <<E>>, 停止继续扫描
+        } else if (MatchMarker(line, "<<A:") != nullptr) {
+            // 动作行(<<A:...>>)由动作解析器负责执行, 不经过这里 —— 它不是"未知
+            // 标记". 2026-11-17: 以前这里会跟着打 WARNING: unknown marker line
+            // (not executed), 日志里看起来像动作没执行(用户实测: 连发三次 look 都
+            // 顶着这条警告), 实际动作是好的. 静默跳过.
+            // 不动 count: 动作数由 ProcessAutoPlayActions 单独统计后并入 cmds
+            // (P2dsUi_20_Public.inc:647 cmds += actionCmds), 这里再加会重复计数.
+        } else if (line[0] == 0x3c) {
+            // 未知/写坏的标记行(v0.6.0): 一行都不执行, 但要在控制台留痕 ——
+            // 否则玩家看到的只有"AI 说它切了图", 而控制台什么都没有.
+            char preview[128];
+            snprintf(preview, sizeof(preview), "%.120s", line);
+            ConsoleMsg("P2DS: WARNING: unknown marker line (not executed): %s\n", preview);
         }
     }
     return count;

@@ -29,6 +29,16 @@
 //                            命令文本会原样传给引擎(引号/括号/分号/逗号等
 //                            控制台语法字符全部保留, 不做转义/过滤), 执行结果
 //                            记入历史; 命令文本长度上限 512 字符
+//   <<CMD:命令文本>>          Windows shell 命令(2026-11-18, 第九十二轮): 由
+//                            cmd.exe /c 执行, 工作目录 = 游戏目录(portal2.exe
+//                            所在), stdout+stderr 合并后作为工具结果回到对话;
+//                            单条 15 秒超时(超时强杀), 输出 8 KB 截断;
+//                            命令文本按 UTF-8 转宽字符走 CreateProcessW
+//                            (中文路径可用), 输出按 UTF-8 读回; 超时只杀
+//                            cmd.exe 本身, 它再起的子进程可能残留.
+//                            **默认关闭**: 必须玩家在控制台开 p2ds_allowcmd 1;
+//                            普通模式下 AI 自己发的 p2ds_allowcmd 命令会被拒
+//                            (开发者模式例外), 破坏性命令普通模式拦/开发者模式不拦
 //
 // 安全约束:
 //   - 文件名: 不含路径分隔符/危险字符/"..", 长度 <= 64; 禁止单双引号/括号/
@@ -63,6 +73,11 @@ void SetConsoleExec(void* engineClient, FnConsoleExec execChecked,
 typedef const char* (*FnScreenshotNameProvider)();
 void SetScreenshotNameProvider(FnScreenshotNameProvider fn);
 
+// 安全策略注入(2026-11-18, 第九十二轮): P2dsUI 在 p2ds_allowcmd / p2ds_devmode
+// 变更时推过来. allowed=false 时 <<CMD:>> 一律拒绝; devMode=false 时破坏性
+// 命令被拦(用户要求: 普通模式严格拦, 开发者模式不拦).
+void SetShellPolicy(bool allowed, bool devMode);
+
 // 扫描 reply 中的文件命令并执行; 执行结果追加写入 result(0 结尾);
 // 返回执行的命令数(0 = 无命令, 调用方可跳过后续处理)
 int ProcessCommands(const char* reply, char* result, size_t cap);
@@ -72,4 +87,12 @@ int ProcessCommands(const char* reply, char* result, size_t cap);
 // 返回 false. 图片的网络识别由 P2dsUI/P2dsNet 异步执行, 本模块只做文件定位.
 bool TakePendingSee(char* pathOut, size_t pathCap, char* nameOut, size_t nameCap);
 
+// ---- 第七十一轮(2026-11-15): 控制台命令队列 ----
+// <<C:>> 的命令不再就地执行(那会发生在绘制帧的调用栈里, 第二次换关稳定崩溃),
+// 而是入队, 由 p2ds.cpp 的 GameFrame(服务器帧)取出执行; 排队超过 5 秒还没被
+// 取走(主菜单/暂停时服务器帧不走)则由渲染帧兜底执行.
+bool QueueConsoleCmd(const char* cmd);              // 任意线程: 入队
+int  DrainConsoleCmds(int maxRun, bool onlyStale);  // 引擎线程: 取出执行
+int  PendingConsoleCmdCount();                      // 队列里还有几条
+void NotifyLevelInit(const char* mapName);          // LevelInit: 解锁下一次换关
 } // namespace p2dsagent

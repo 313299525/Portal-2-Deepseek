@@ -6,7 +6,7 @@
 
 **把 DeepSeek 大模型接进《传送门 2》——在游戏里对话、看图、读网页，甚至把它自己解谜。**
 
-[![Version](https://img.shields.io/badge/version-v0.5.0--beta-blue)](RELEASE_NOTES.md)
+[![Version](https://img.shields.io/badge/version-v0.8.0--beta-blue)](RELEASE_NOTES.md)
 [![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20Portal%202%20x86-lightgrey)]()
 [![License](https://img.shields.io/badge/license-MIT-green)](LICENSE)
 [![API](https://img.shields.io/badge/API-DeepSeek%20Platform-4B6BFB)](https://platform.deepseek.com)
@@ -34,6 +34,7 @@
 ### 对话与攻略
 
 - **游戏内对话框**：主菜单、暂停界面、合作菜单都能打开；原生输入框 + 中文输入法，Enter 发送，↑/↓ 翻历史；对话记录自动存盘，重启游戏接着聊。
+- **界面配色可换**(v0.6.0): 设置页新增一行 **UI Color** 色相滑块(0..359, **默认 230 = 原来的蓝**), 拖一下整套界面一起换色 —— 顶部栏 / 设置弹窗 / 聊天卡片 / 自动游玩 HUD / 语音悬浮框同色; 拖动时实时预览, 松手才写进 `settings.cfg`(`p2ds_uicolor`); 下面还有一行 **Tone**(浓淡 0..100, **默认 50 = 现状**, 0 = 完全去彩的灰白界面, 100 = 最浓最深, 写 `p2ds_uitone`), 右侧 **Default** 按钮一键回蓝(230 + 50)。
 - **深度思考（Deep Think）**：默认开启，AI 先推理再回答，适合问机制、问解法。
 - **联网搜索（Search）**：走官方服务端工具 `deepseek_web_search`，命中的网页以 `[来源]` 列在回答末尾（最多 6 条）；**这些来源行不会被朗读出来**。开思考 = 官方「深度思考搜索」（多轮检索、会打开网页），关思考 = 普通联网搜索。
 - **回答有格式纪律**：这是一块游戏内的聊天窗，不是文档——提示词要求它不写 `###` 标题、不加粗、不用 emoji、不堆项目符号，事实性问题一句话答完。
@@ -41,11 +42,15 @@
 ### 看图
 
 - **识图**：截图直接发给支持看图的 **Flash** 模型，AI「看到」画面再回答。截图方式：输入框旁的 **Snap** 按钮、控制台 `p2ds_screenshot`、或 `p2ds_snap`（截图+发送一步完成）。
-- **AI 自己要看图**：自动游玩时它会在需要时发 `<<SEE:>>` 让插件截图给它；当前模型若是 **Pro (No Vision)**，插件会拒绝并提示你切回 Flash。
+- **AI 自己要看图**：发 `<<SEE:文件名>>` 就能看 `screenshots\` 里的任意一张图（v0.6.0 起是**单跳**：那张图直接作为附图挂到下一轮，不再经识图模型转述成文字）；当前模型若是 **Pro (No Vision)**，插件会拒绝并提示你切回 Flash。
+- **插话也带图**：自动游玩中按 Esc 暂停打字插话，那条消息会自动附上最近一张截图，问"你刚才为什么不往背后看"时它没法拿"看不了"搪塞。
 
 ### 让 AI 玩
 
-- **自动游玩（autoplay）**：`p2ds_autoplay 1` 之后，AI 接管视角与操作：截图观察 → 规划路线 → 转身、走路、跳、蹲、按 E、放传送门、拿方块、放方块；卡住会自己后退重看。期间输入框锁定（防止误触），`p2ds_autoplay 0` 或 `p2ds_stop` 随时退出。
+- **自动游玩（autoplay）**：`p2ds_autoplay 1` 之后，AI 接管视角与操作：截图观察 → 规划路线 → 转身、走路、跳、蹲、按 E、放传送门、拿方块、放方块；卡住会自己后退重看。期间想插话就按 Esc 暂停、在输入框打一句回车（回车 = **插话**，它会先用 2~4 句说明刚才在做什么、为什么，然后继续玩，不会中断循环）；`p2ds_autoplay 0` 或 `p2ds_stop` 随时退出。
+- **单跳看图（v0.6.0）**：自动观察拍到的截图**直接作为附图**挂进决策请求，模型一次就能看到原画面再给下一步动作 —— 不再先把图交给识图模型转述成文字再发一遍。每步耗时从 8~12 秒降到 3~5 秒。
+- **进度看得见（v0.6.0）**：自动游玩时屏幕顶部一行 `AUTO PLAY   batch N   |   阶段`，阶段在 `thinking 2.3s` / `acting (3 keys held)` / `capturing screen` / `watching` / `waiting for you` 之间切换，右侧显示最近一批的原始动作。
+- **记得上一眼看过什么（v0.6.0）**：最近几轮（`p2ds_frames`，默认 4）的截图会跟着各自那一轮一起发出去，AI 不再"每轮第一次睁眼"；每轮观察开头插件会报三个原始数值 —— 当前坐标、当前朝向 yaw、上一批实际位移(一步没走会被点名"基本没动 = 被挡住/没走成"); 房间归属与"该往哪走"不再由插件猜, 全部写在你自己的关卡描述里。
 - **开发者回合制（`p2ds_devmode 1`）**：关掉自动观察，变成「它说一步、你回车一步」，调试关卡行为时用。
 
 ### 智能体工具（不用你手动转达）
@@ -59,12 +64,20 @@
 | `<<SEE:>>` | 请求看当前画面（仅 Flash） | — |
 | `<<FETCH:网址>>` | 抓取网页正文再回答 | `<<FETCH:https://example.com/doc` |
 | `<<A:动作>>` | 自动游玩的动作行（走/转/跳/按 E…） | `<<A:forward 1.5>>` |
+| `<<R:available_maps.txt>>` | 真实存在的地图名清单（启动时自动扫描，含 dlc1/2/3） | `<<R:available_maps.txt>>` |
 
 ### 读网页
 
 - AI 输出 `<<FETCH:网址>>`，插件调官方 `POST /v1/tools/fetch` 把网页正文（Markdown）抓回来交给它，然后它继续回答；你也可以控制台直接 `p2ds_fetch <网址>`。
 - 正文最多 24 KB（超出截断）；文章、文档、wiki、GitHub 页面能读，**谷歌/百度首页、搜索结果页、要登录的、纯 JS 渲染的页面读不到**（服务端只返回正文 Markdown）。
 - 每成功一次算一次计费（5 元/1000 次），开关 `p2ds_fetch`。
+
+### 换关 / 地图名
+
+- 插件每次启动都会扫 `portal2\maps` 与 `portal2_dlc1/dlc2/dlc3\maps` 里的真实地图名, 去重写进 `p2ds_content\files\available_maps.txt`(控制台 `P2DS: maps: N name(s) scanned (portal2 + dlc1..3)`); 每关第一次提问时还会在消息末尾附一行 `[可用地图名 N 个]`。
+- 所以「关卡描述清单里没有」不再等于「这张图不存在」—— `bgmap` 就在 dlc3 里、没有关卡描述。切图照旧: `<<C:changelevel 地图名>>`。
+- 标记写歪也能执行: `<</C:changelevel bgmap>>`(多一个斜杠)现在同样会被执行; 认不出的标记行不再当正文显示给你看(控制台留一条 `P2DS: WARNING: unknown marker line (not executed)`)。
+- 服务端偶发 `internal_error`(HTTP 200 但响应里没有 `choices`)现在会自动退避 1 秒 / 2 秒各重试一次, 不再让你白问一遍; 重试期间按 Stop 立刻收手。
 
 ### 语音朗读（TTS）
 
@@ -83,7 +96,7 @@
 ### 关卡要点
 
 - 进入新地图时把这一关的**标题 / 目标 / 关键机制**（描述前 3 行）打进控制台：`P2DS: level <地图名>` + `  | ...`；
-- 本关**第一次**提问时自动把这段要点附在问题尾部，省掉 AI 先读关卡文件的一轮往返（同一关只附一次，`p2ds_levelbrief` 可关）。
+- 本关**第一次**提问时自动把这段要点附在问题尾部，省掉 AI 先读关卡文件的一轮往返（同一关只附一次，`p2ds_levelbrief` 可关）；**v0.6.0 起附的是整份描述**（最多 16 KB，不再是前 3 行），所以把目标、房间坐标、机关规则写进 `level_description\<地图>.txt` 它就能直接看见。
 
 ---
 
@@ -127,6 +140,7 @@
 
 - **Update Prompts**：把内嵌的角色提示词刷新到 `p2ds_content\system_prompt.txt`。初次载入会自动生成；如果你自己改过那个文件，插件**不会**覆盖它（这是特性，方便你自定义人格）。
 - **Voice Key**：想用说话代替打字就先绑个键（见上文「语音输入」）。
+- **UI Color**: 设置页第二根滑条, 换个颜色就换个心情(默认 230 = 蓝; 改坏了在控制台敲 `p2ds_uicolor 230` 就回来)。下面 **Tone** 是浓淡(默认 50; **0 = 灰白界面**, 100 = 最深最浓), 想变灰就把它拉到 0; 右侧 **Default** 一下把两根一起复位; 也能直接说颜色词: `p2ds_color skyblue` / `p2ds_color navy 80` / `p2ds_color tone 0`。
 
 ## 模型选择
 
@@ -159,7 +173,7 @@
 
 ### 自动游玩
 
-`p2ds_autoplay 1` 开始，`p2ds_autoplay 0` 结束。开启时：强制 Flash 模型 + 独立会话（`conv_autoplay_*`）+ 输入框锁定 + 每轮结束自动截图回环。
+`p2ds_autoplay 1` 开始，`p2ds_autoplay 0` 结束。开启时：强制 Flash 模型 + 独立会话（`conv_autoplay_*`）+ 每轮结束自动截图回环（按 Esc 暂停后可以直接打字插话，回车即插话，不会退出自动游玩）。
 
 ---
 
@@ -170,11 +184,20 @@
 | 命令 | 说明 |
 | --- | --- |
 | `p2ds_openui` | 打开 / 关闭设置弹窗 |
-| `p2ds_ui_status` | 打印诊断：模型、音量、ASR、搜索参数、缓存命中、绘制统计等 |
+| `p2ds_welcome [reset]` | 再显示一次欢迎卡片(新版首次载入会自动显示一次, 任意键或 5 秒后消失); `reset` = 连「这个版本已经看过」的记录一起清掉, 下次载入重新出现 |
+| `p2ds_ui_status` | 打印诊断：模型、音量、ASR、搜索参数、缓存命中、绘制统计等。`p2ds_ui_status 0` / `1` = 摘掉 / 装回插件装在引擎上的三处钩子(面板遍历 / 引擎 Paint / 输入)，用来判断某个渲染故障是不是插件造成的(`0` 期间插件界面与精灵全部停止绘制)；`p2ds_ui_status 2` = 钩子照挂但一笔不画(分辨"钩子本身"和"钩子里的绘制") |
 | `p2ds_history` | 打印对话记忆（时间 / 关卡 / 提问 / 回复） |
 | `p2ds_chat_clear` | 清空上下文，开新会话 |
 | `p2ds_screenshot [名字]` | 截图到 `p2ds_content\screenshots\` |
 | `p2ds_snap` | 截图并直接发给 AI（仅 Flash） |
+| `p2ds_color <0..359 / 颜色单词> [0..100]` | 直接改界面配色(与设置页两根滑条同一套值): 越界数字 / 认不出的词 / 不在 0..100 的浓淡**直接忽视**(不改也不夹), 色相小数四舍五入到整度; 颜色词 **75 个**(纯色环 24 个 + 浅色 skyblue lightblue babyblue lavender mint peach coral lemon cream + 深色 navy cobalt denim forest olive gold brown burgundy maroon charcoal + 无彩 gray grey silver white charcoal black + 只改浓淡 pale muted vivid deep dark), 词自带浓淡, 命令行给的浓淡优先; `default` 回默认蓝 + 浓淡 50; `p2ds_color tone 30` 只改浓淡; 无参数打印当前 hue/tone 与完整词表 |
+| `p2ds_sprite <子命令>`(另有二十多条等价的 `p2ds_sprite_*` 顶层命令, 输入 `p2ds_sprite_list` 全列) | 世界坐标精灵(立牌姿态, 会被墙、道具、实体挡住)。常用: `1`/`0`(与 `p2ds_sprite_on` / `_off` 等价, 状态写进 settings.cfg, 设置页也有开关) · `2`(屏幕 UI 模式: 不读相机、不做投影, 当 UI 图片画在所有面板上面, **主菜单里也看得见**; 左键拖着走是弹簧跟手, 甩快了会飞出去、撞屏幕边反弹、落地压一下, 轻点只弹一下; 命中区只认纹理的不透明部分, 所以它压在面板上时透明边下面的按钮照样能点; 坐标不落盘) · `say [秒] <文本>`(头顶气泡, 默认 6 秒 / 1..60, 无文本 = 关掉; 两种模式都能用, 不落盘) · `pin [场景名]`(把此刻坐标记成这张图的「进图摆一次」, 写进 `p2ds_content\scenes\<地图>.p2sc`) · `mat <路径>` · `height <单位>` · `fov <角度>` · `eye <单位>` · `stance <upright|camera>` · `occ <0|1>` / `occ glass <0|1>`(玻璃、水、栅栏这类透明面是否穿过, 默认穿过) / `occ surface`(诊断: 射线命中过哪些表面) · `follow <0..3>`(跟随: 关 / 正前方 / 同伴 / 看不见才追) · `horror <0|1>` 与 `horror_watson`(看不见就瞬移到你背后, 后者是福尔摩斯华生 bug 的复刻) · `zoom <0|1>`(跟随引擎缩放状态; 当前读不到引擎 fov, 见 docs/待办与搁置.md) · `status` / `diag` / `list`。第百二十五轮起调参命令全部删掉、数值固化在代码里: 每帧采样 · 16 条遮挡带 · 画面变化驱动且至少每 100 ms 重算 · 遮挡到实体(其他玩家不挡) · 跟随 200 单位 · 恐怖跟随 320 单位 / 0.7 s |
+| `p2ds_path_record [名字]` / `p2ds_path_play [名字]`(全部动作另有整条命令: `_record_start` / `_record_stop` / `_add` / `_del` / `_time` / `_save` / `_load` / `_files` / `_delete` / `_export` / `_use` / `_clear` / `_list` / `_stop` / `_mode` / `_speed`; 两段式 `p2ds_path <动词>` 同样有效 —— 引擎的 TAB 补全只认整条命令名) | 给世界精灵排一条路线(独立命令, 不挂在 `p2ds_sprite` 下面)。**日常只要两条**: `p2ds_path_record 名字` → 你自己走一遍 → **再敲一次同一条命令**就结束并自动存成那个名字(每 50 ms 采一次, 距上一点 <1 单位丢弃 = 站着不动不记点, 最多 512 点 = 25.6 秒; 实际落点在你显卡那一帧上, 60 fps 时是 50~66 ms 一档, 所以录出来的时间常见 0.06 / 0.07) · `p2ds_path_play 名字` 一步到位: 先读 `p2ds_content\paths\<名字>.p2dp`(找不到再找内置路线), 然后开始走。细调仍然全在: `add [x y z] [秒]` 手加一点(不填坐标 = 你脚下, 会向下打射线贴地) · `time <序号> <秒>` 改某一段的时长 · `save [名字]` / `load <名字>` / `files` / `delete <名字>` 管理 `p2ds_content\paths\<名字>.p2dp` —— **第百三十三轮起是二进制**(每点 9 字节: 3 个 1/4 单位 int16 相对坐标 + uint16 毫秒 + 1 字节标志, 文件头 22 字节, 512 点约 4.6 KB, 同样的 txt 约 15 KB; 老 `.txt` 仍然能读, 只是不再写) · `export [名字]` 把当前路线写成一个 C++ 数组(`.inc`), 贴进 `P2dsUi_14_Sprite.inc` 的 `g_BakedPaths[]` 重编译就成了**内置路线**, 之后 `use <名字>` 直接调, 不需要任何文件 · `list` / `del <序号>` / `clear` 管理 · `stop` 停下(留在原地, 点位保留) · `mode once|loop|ping-pong`(**默认 once**: 走到最后一点就停住留在那儿, 想循环得自己选) · `speed <单位每秒>` 只是兜底(默认 120, 8..400, 点上有时间就不看它)。**每个点存"到下一个点走多少秒"**: 录制时写进去的是你真实走这一段花的时间(所以走快的段就快, 走慢的段就慢, 站着不动那段不会被记成点), 缺省或无效时是 0.05 秒, 并沿用前一个点的值。走路径时**路径独占位置**(`play` 会把 follow / horror 关掉); **穿传送门录到的那一段是瞬移**: 判据是**段时长 = 0**(`p2ds_path time <序号> 0` 也能手标), 播放时先等一拍(0.05 s)再落点、不滑过去; 录制端负责决定哪一段是 0 —— 用上一段速度 + 允许的加速度(2500 u/s²)算出这一拍最多能走多远, xyz 三个轴分别比, 任何一个超了才写 0, 否则写真实时间, 录的是脚下地面所以跳/蹲不影响高度; 路线在内存里, 换图即清空(存过文件就能 `load` 回来); 卡片没有碰撞, 走进墙里会被遮挡挡掉一段 |
+| `p2ds_input_isdown [0\|1]` | **诊断命令, 不是修复的一部分**: 鼠标漏进引擎已经修在窗口消息层(见 `p2ds\src\ui\P2dsUi_12_ChatInput.inc` 的 `GameWndProc`, 吞按下/抬起/按住期间的 `WM_MOUSEMOVE`), 这条命令只用来验"这个 build 的 `IInputSystem` 虚表动过没有"。不带参数 = 报状态(`isbuttondown hook=%d blocked=%u`, 正常应一直是 `0 0`); `probe` = 只读报告 + 码位名字表(**不调用任何猜测的槽位**); `patch` = 打补丁再立刻还原(实测 66 项, 复制/还原没问题); `1` 默认拒绝安装, 只有 `1 force` 能覆盖 —— **force 实测会崩**: 装上后引擎第一次调用进程就没了, 2026-11-30 已封死 |
+| `p2ds_scene_*`(15 条: `_list` `_add` `_zone` `_when` `_do` `_set` `_on` `_off` `_del` `_test` `_save` `_load` `_panel` `_ui` `_pin`) | **情境系统(第百五十一/一百五十三轮)**: 一张地图最多 16 个「情境」, 每个 = 一组条件 → 一串动作。条件: `zone`(立方体进出) / `map` / `timer after|every <秒>` / `look <lo> <hi>` 或 `look sprite` / `speed above|below|still <值>`, 组合方式 `all` 或 `any`; 动作: `cmd <命令行>` / `sprite 1|0|tex <名字>` / `warp player|x y z`。**条件是电平**: 组合从假变真那一拍触发一次, 再受 `refire`(冷却毫秒, 默认 5000)与 `max`(次数)限流; 动作级 `delay=<秒>` 与 `fires=<次数>`。典型四步: `p2ds_scene_add 客厅` → 站一角 `p2ds_scene_zone 客厅 A` → 站对角 `p2ds_scene_zone 客厅 B` → `p2ds_scene_when 客厅 zone` → `p2ds_scene_do 客厅 cmd p2ds_path_play 路线`, 之后走出走进盒子精灵就自己走(`_test` 不看条件直接跑一遍)。一图一份 `p2ds_content\scenes\<地图>.p2sc`(进图自动读; **改动只进内存**, 只有 `_save` 写盘; 旧版 `.bin` 还读得到, 下次存盘自动迁移; 不跨版本兼容)。**面板**: `p2ds_scene_panel [0|1]`(别名 `p2ds_scene_ui`) 或菜单栏 `Scene` 按钮(只在主菜单/暂停可见) —— 左侧情境列表、右侧条件与动作、底部四排按钮(新建/删除/开关/试跑/存盘/读盘、记角点 A/B、加五种条件、加三种动作、关闭)与一行文本输入(只收 ASCII, 中文名请用命令行敲); 第一排末尾的 **Pin** 按钮 = `p2ds_scene_pin`(把精灵此刻坐标记进这张图, 立刻写盘)。求值只在服务器帧, 暂停整轮冻结; 精灵关着时 `sprite`/`warp` 跳过并记原因。`ai`/`hud`/`walkto` 三种动作还没接。**每张图记住精灵摆位**: `p2ds_scene_pin [名字]`(默认名 `sprite`, 与 `p2ds_sprite pin` 同一件事) 把精灵此刻的坐标压成一条 `when map` + `do warp … fires=1` 的情境并立刻写盘 —— 之后每次进这张图, 精灵自动回到那个位置一次(同一张图读档、从菜单再进来都算) |
+| `p2ds_path_ui [0\|1]` / `p2ds_path_panel [0\|1]` | **开发者专用**(两个名字同一功能): 打开路线编辑器。左列是磁盘上的路线文件(选一个 → Load / Del), 右列是当前路线的点(选中 → Del pt / t ±0.05), 按钮 Rec / Play / Stop / Add(在你脚下加一点) / Clear / Mode / Export / Close, 标题栏右上角 **X** 关闭, **拖标题栏可以搬动面板**(位置记到本次运行结束, 默认居中), 底部是保存名字(点一下就能打字, 回车确认)。只在主菜单/暂停里出现, 但**重开暂停会自己回来**不需要重新敲命令; 我们自己打开设置弹窗时它会自动让位; 它只吃落在面板里的点击, **面板外的菜单栏/聊天/设置照常能点**; 所有动作都走和命令行同一份实现, 没有它也能用 `p2ds_path_*`; 菜单栏上 **Settings 左边多了一个 `Path Editor` 按钮**, 与这条命令同一个开关;**按下去菜单栏连同设置弹窗一起收起**(屏幕立刻换画面 —— 玩家 m08229 反馈不收起来就像按坏了), 关掉面板后菜单栏自己还回来 |
+| `p2ds_path_mark [n] [0\|1]` / `p2ds_path_go` | **路线停靠点(第百三十八轮)**: 精灵走到标了停靠的点就停下等指令(不交出位置控制权, 所以它停在原地而不是飘回你身边); `p2ds_path_mark` 不给参数 = 给刚记下的最后一点打「停靠」, `p2ds_path_mark <第几点从 0 数> [0\|1]` 精确改; `p2ds_path_go` 让停在停靠点的精灵继续走。停靠点写进路线文件, 编辑器里也能按 `Stop pt: ON\|off` 与 `Go` 按钮操作(停靠点行显示 `[stop]` 且标黄) |
+| `p2ds_precache <模型或材质名> [...]` | 让引擎当场预缓存一个模型/材质, 打印它返回的索引(`>=0` = 引擎接受了这个名字)以及调用前后的 `IsModelPrecached`(第七十九轮; 2026-11-29 从 `p2ds_precache_model` 改名) |
 | `p2ds_fetch <网址>` | 让 AI 读一个网页（官方 `/v1/tools/fetch`） |
 | `p2ds_stop` | 停止当前输出；自动游玩中同时退出自动游玩 |
 | `p2ds_wait <秒> <指令>` | 延迟执行一条控制台命令，如 `p2ds_wait 3 changelevel 4` |
@@ -200,7 +223,11 @@
 | `p2ds_asrbox` | `1` | 语音悬浮框 | ✅ |
 | `p2ds_voice_key` | 空 | 说话热键（插件自动 bind / unbind） | ✅ |
 | `p2ds_levelbrief` | `1` | 进关首问自动附带关卡要点 | ✅ |
-| `p2ds_fetch` | `1` | 允许 AI 用 `<<FETCH:>>` 抓网页 | ✅ |
+| `p2ds_fetch` | `1` | 允许 AI 用 `<<FETCH:>>` 抓网页（第百二十轮起是命令形式 `p2ds_fetch 1\|0`，不再是 ConVar；值仍写 settings.cfg） | ✅ |
+| `p2ds_frames` | `4` | 每轮额外附带的最近截图张数（0-8，0 = 只带当前帧） | ✅ |
+| `p2ds_uicolor` | `230` | 界面配色色相 0-359(0 红 / 60 黄 / 120 绿 / 180 青 / 230 蓝 = 默认 / 270 紫) | OK |
+| `p2ds_uitone` | `50` | 界面配色浓淡 0-100(**默认 50 = 现在的样子**: 0 = 完全去彩的灰白界面 / 25 = 很淡 / 100 = 最浓最深); 越界的值直接忽视、不夹边界 | OK |
+| `p2ds_unlockplayers` | `0` | **开发者指令**: `0` = 关(逐字节还原, 默认) / `1` = 把引擎人数上限抬到 **33**(引擎玩家数组本身就是 0..32 共 33 个槽位)。**不写 settings.cfg**(每次启动都是 0)、**不写 maxplayers**(服务器/map 开几个人就几个人, 多出的槽位不会自动生成玩家)。单人图一旦 >1 人, 引擎按多人规则跑(不能暂停, 单人脚本走多人分支)。需要启动参数 `-allowspectators`(后置事件已加) | ❌ |
 | `p2ds_autoplay` | `0` | 自动游玩（进游戏一律从关开始） | ❌ |
 | `p2ds_devmode` | `0` | 开发者回合制（调试用） | ❌ |
 | `p2ds_paintmode` | `0` | 绘制路径逃生阀（诊断用） | ❌ |
@@ -246,7 +273,7 @@ A：看设置页 Model 是不是 **Pro (No Vision)**——它不接受图像输�
 A：先确认 `p2ds_fetch` 没关（默认 1）。还不行是页面本身读不到：谷歌/百度首页、搜索结果页、要登录的、纯 JS 渲染的都抓不到（服务端只回 Markdown 正文）。文章、官方文档、wiki、GitHub 正常。控制台 `P2DS: fetch ok` / `P2DS: fetch failed (HTTP ...)` 会说明哪一步失败。
 
 **Q：输入框没反应 / 卡在自动游玩？**
-A：自动游玩期间输入框锁定是设计。`p2ds_autoplay 0` 或点 **Clear** 结束；还不行就 `p2ds_exit` 后重新 `plugin_load p2ds`。
+A：游玩中游戏占着 WASD，输入框只在按 Esc 暂停后出现；想插话就暂停后打字回车（回车是插话，不是退出自动游玩）。要彻底退出用 `p2ds_autoplay 0` 或点 **Clear**；还不行就 `p2ds_exit` 后重新 `plugin_load p2ds`。
 
 **Q：提示 API Key 无效 / 连接失败？**
 A：设置页 **Test** 测一遍；确认能连 `api.deepseek.com`；余额不足也会失败。
@@ -264,10 +291,13 @@ A：v0.5.0 已修（解析 ASR 返回的原始 UTF-8 时曾按字节逐个重新
 A：v0.5.0 已修（去重状态没在「没有描述」这条路径更新，导致每帧重复打）。升级即可。
 
 **Q：自动玩的时候撞墙 / 原地打转？**
-A：它内置了自查规则（贴墙会后退、转向、重新观察），仍卡住可以 `p2ds_stop` 打断，手动走两步再说「继续」。
+A：它内置了自查规则（贴墙会后退、转向、重新观察），而且**连续 2~4 轮一步没动时插件会强制脱困** —— 丢掉模型那一批动作，自己执行 `后退 900ms → 左转 90 度 → 前进 700ms`（控制台 `P2DS: autoplay: forced escape ...`），再把新坐标回传给模型；连 5 轮不动就停下报告等你。仍卡住可以 `p2ds_stop` 打断，手动走两步再说「继续」。
+
+**Q：屏幕顶部那行 `AUTO PLAY  batch 7  |  thinking 2.3s` 是什么？**
+A：v0.6.0 加的自动游玩进度条。`batch N` 是已经执行完的动作批数，竖线后面是当前阶段：`thinking`（模型在想，带已等秒数）、`acting (N keys held)`（正在按键）、`capturing screen`（截图）、`watching`（等画面静止）、`waiting for you`（开发者回合制在等你回车）。第二行是最近一批的原始动作。它只在自动游玩循环里出现，截图给模型看时会自动隐藏，不会污染画面。
 
 **Q：不满意 AI 的语气和长度？**
-A：提示词是纯文本：改 `p2ds_content\system_prompt.txt`（或仓库里的 `p2ds/assets/system_prompt.txt`），或设置页点 **Update Prompts** 用内嵌版覆盖。
+A：提示词是纯文本：改 `p2ds_content\system_prompt.txt`（或仓库里的 `p2ds/assets/prompt/system_prompt.txt`），或设置页点 **Update Prompts** 用内嵌版覆盖。仓库侧说明见 `p2ds/assets/prompt/README.md`（两个提示词 + `ref\` 下的参考资料；参考资料运行时释放到 `p2ds_content\files\`，AI 按需读）。
 
 **Q：支持合作模式（2P）吗？**
 A：可以运行，对话会附带两人的坐标；自动游玩这类单人向功能在合作模式可能不稳。
@@ -292,7 +322,7 @@ A：不能，代码里的接口、UI 钩子、关卡描述都是按 Portal 2 写
 
 1. 打开 `p2ds/p2ds.slnx`；
 2. 选 **Release \| Win32** → 生成；
-3. 生成后事件会把 `p2ds.dll` 复制到工程里写死的游戏目录（`p2ds/p2ds.vcxproj` 的 PostBuildEvent，**换机器要改路径**），随后自动用 `-hijack -console +plugin_load p2ds` 启动游戏，方便边编译边测；
+3. 生成后事件会把 `p2ds.dll` 复制到工程里写死的游戏目录（`p2ds/p2ds.vcxproj` 的 PostBuildEvent，**换机器要改路径**），随后自动用 `-hijack -console -netconport 10000 +plugin_load p2ds` 启动游戏，方便边编译边测（`-netconport 10000` 会开一个远程控制台端口，外部工具可以不经游戏窗口直接发控制台命令；不想开就删掉这个参数）；
 4. 如果编译时游戏还开着、DLL 被占用，日志会打 `[p2ds] DLL copy failed` 且**不会**启动游戏——关掉游戏重编即可；
 5. 提示词与关卡描述是**构建时自动生成**的（`p2ds/gen_prompt.ps1` / `p2ds/gen_levels.ps1` → `P2dsPromptData.hpp` / `P2dsLevelData.hpp`），不要手改这两个 hpp。
 
@@ -347,7 +377,10 @@ Portal-2-Deepseek/
 
 | 版本 | 日期 | 主要内容 |
 | --- | --- | --- |
-| **v0.5.0-beta**（当前） | 2026-11-14 | 语音输入 ASR（按住说话 / 悬浮框 / 设置页绑键）+ 语音朗读 TTS + 关卡要点 + 回复提速 + 联网搜索改官方工具格式 + AI 读网页 `<<FETCH:>>` + 模型合并为 Flash / Pro (No Vision) + 回答更短更有格式纪律 |
+| **v0.8.0-beta**（当前） | 2026-12-01 | 情境系统：用「条件 → 动作」让精灵 / 命令 / AI 按位置·地图·时间·朝向自动触发 —— 15 条 `p2ds_scene_*` 命令 + 自带编辑器面板 + 每张图一份 `.p2sc` 存档（在每张图里 `p2ds_sprite pin` 记一次坐标，精灵就会自己在原地等着）。精灵新增**屏幕 UI 模式** `p2ds_sprite 2`（主菜单也看得见、左键可拖）+ 手感包（弹簧跟手 / 甩飞 / 落地压扁）+ 头顶说话气泡 `p2ds_sprite say` + 命中区只认不透明像素 + 换图不再自动贴脸。界面：欢迎卡片与控制台欢迎块、聊天卡片可拖 + 滚动条可拖 + 吞点击、scene 面板与路线编辑器统一版面。沙盒：shell 黑名单按词边界扩到 42 条、中文输出不再变问号、关机/睡眠/`quit` 普通模式先警告一拍再放行。 |
+| v0.7.0-beta | 2026-11-16 | 工程结构：`P2dsUI.cpp`(11215 行) 拆成骨架 + 当时的 23 个片段(include 片段法, 逐字节等价)。汇总第六十~七十七轮: 崩溃黑匣子 v2 + 引擎命令改由服务器帧排队执行(第二次 map 必崩的根因) + 自动游玩第二三期 + 界面配色可换/浓淡可调 + 分辨率版面统一几何 + `p2ds_unlockplayers`(默认 0) + 世界精灵 `p2ds_sprite` |
+| v0.6.0-beta | 2026-11-14 | Autoplay 优化第一期：自动观察改单跳看图（截图直接当附图，每步 8~12 秒 → 3~5 秒）+ 自动游玩进度 HUD |
+| v0.5.0-beta | 2026-11-14 | 语音输入 ASR（按住说话 / 悬浮框 / 设置页绑键）+ 语音朗读 TTS + 关卡要点 + 回复提速 + 联网搜索改官方工具格式 + AI 读网页 `<<FETCH:>>` + 模型合并为 Flash / Pro (No Vision) + 回答更短更有格式纪律 |
 | v0.4.0-beta | 2026-11-14 | 语音朗读（TTS）、适配官方新模型（`deepseek-flash` / `deepseek-v4-pro`）、联网搜索工具名更新、Responses API 参数校正 |
 | v0.3.0-beta | 2026-08-24 | 截图命令、识图模式、Snap、自动游玩观察循环、UI 稳定性 |
 | v0.2.0-beta | 2026-08-23 | 输入框原生化 + 中文输入法、绘制闪烁修复、合作模式适配 |
@@ -357,11 +390,21 @@ Portal-2-Deepseek/
 
 代码以 **MIT** 许可发布，见 [LICENSE](LICENSE)。
 
+**虚拟形象素材不属于 MIT。** `p2ds_content\avatar\` 下的动画来自 [dsh-pet](https://github.com/PC2005-cloud/dsh-pet)，形象是社区二创的 DeepSeek「大肥鱼」（鲸鱼娘），**不是 DeepSeek 官方形象**，适用 **CC BY-NC-SA 4.0**（署名 · 非商业 · 相同方式共享）：
+
+- 不得商用（收费、内购、赞助解锁、捆绑销售都不行）；
+- 必须保留署名：上游 <https://github.com/PC2005-cloud/dsh-pet>；原型「溟月」出自 B 站 @上善无形，DeepSeek 版（女仆鲸鱼娘）设计出自 B 站 @ZipZipPipe；
+- 改过的形象必须以同样的 CC BY-NC-SA 4.0 发布。
+
+完整条款、上游声明原文与我们这边的义务见 [docs/虚拟形象·授权与署名.md](docs/虚拟形象·授权与署名.md)。打包工具会在 `avatar\` 下自动生成 `CREDITS.txt`，随素材一起分发。
+
 《传送门 2》与 Source 引擎及其素材版权归 Valve 所有；本插件不包含任何游戏资源，只通过引擎公开接口工作。DeepSeek API 的使用同样受 [DeepSeek 服务条款](https://platform.deepseek.com) 约束。
 
 ## 致谢
 
 - **DeepSeek** —— 提供对话、识图、语音识别、语音合成与联网检索能力；
+- **[dsh-pet](https://github.com/PC2005-cloud/dsh-pet)** —— 屏幕精灵的物理手感、交互判定与气泡排版的参考来源；虚拟形象（大肥鱼 / 鲸鱼娘）的动画素材也来自这里（CC BY-NC-SA 4.0，非商用）；
+- **B 站 @上善无形** —— 「溟月」原型作者；**B 站 @ZipZipPipe** —— DeepSeek 版（女仆鲸鱼娘）形象设计；
 - **Valve / Portal 2** —— 一个足够老、足够好、接口足够开放的引擎；
 - 以及每一个在实机里帮我找出「0.9 秒就停」「中文变乱码」「进关刷屏」的人。
 

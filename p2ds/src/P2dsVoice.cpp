@@ -24,6 +24,7 @@
 #include "pch.h"
 #include "P2dsVoice.hpp"
 #include "Console.hpp"
+#include "P2dsCrash.hpp"
 
 #include <winhttp.h>
 #include <mmsystem.h>
@@ -700,6 +701,8 @@ void RunTask(const char* key, const char* voice, const char* text) {
 // 常驻工作线程: 等事件 -> 取任务 -> 朗读(新任务会打断当前句)
 // ---------------------------------------------------------------------------
 unsigned __stdcall VoiceThread(void* /*param*/) {
+    p2dscrash::SetThreadTag("voice");
+    p2dscrash::SetStage("VoiceThread: tts worker");
     for (;;) {
         if (g_Shutdown) {
             break;

@@ -1,0 +1,91 @@
+// 控制台指令参考手册(sv_cheats / 非作弊 / vscript / p2ds 命令与变量) — 由插件启动时释放到 p2ds_content\files\
+// 用法: <<R:commands.txt>> 按需查阅; 不放心的命令先查这里再执行, 不要凭记忆写参数
+// 注意: 自动游玩模式(autoplay)禁用全部需要 sv_cheats 1 的指令, 只允许非作弊段
+
+# 9. 控制台指令参考手册
+
+sv_cheats 0/1	//0关闭作弊,1开启作弊
+以下指令需要sv_cheats 1才可以执行:
+god	//无敌(值得注意的是在单人模式下第六章第七章是直接回档,所以坠入深渊或酸池这个指令就没用了)
+noclip	//穿墙
+buddha	//受到伤害但不会死亡,血量最低剩1点
+impulse 101	//获得所有武器(在Portal 2中会直接给你一把传送枪)
+give_portalgun	//获得一把标准传送枪(只能发射蓝色传送门)
+upgrade_portalgun	//把传送枪升级为双门传送枪(可发射蓝橙两个传送门)
+upgrade_potatogun	//把传送枪升级为土豆传送枪(可发射蓝橙两个传送门,还有土豆串枪上)
+sv_portal_placement_never_fail 1	//传送门放置永不失败,任何角度都能放门(0为关闭)
+kill	//自杀
+host_timescale 0.5	//游戏整体速度变慢(1为正常,0.5为半速,可以自定义速度)
+phys_timescale 0.5	//仅物理模拟速度变慢(不影响界面)
+sv_gravity 600	//修改重力(默认600,改小可以更慢落地,但是跳跃高度固定)
+player_speedmod 1.5	//玩家移动速度倍率(1为正常,1.5为1.5倍速)
+thirdperson	//切换到第三人称视角
+firstperson	//切回第一人称视角
+fov_desired 90	//修改视野角度(默认75~90)
+net_graph 1	//显示网络/帧率信息面板
+mat_wireframe 1	//线框模式,看到地图几何结构(0关闭)
+volume 0.5	//游戏音量(默认1)
+bind x "say hello"	//把x键绑定为聊天发送hello(引号内可写任意命令)
+unbind x	//解除x键的绑定
+
+以下指令不需要sv_cheats 1也可以执行:
+changelevel sp_a1_intro2	//在已经运行的服务器上跳转到指定地图(地图名见上方列表,推荐,若没有运行游戏例如主菜单则无法使用此指令)
+map sp_a1_intro2	//开启服务器并进入指定地图(多人模式切勿使用,否则可能会错误,主菜单必须使用这个指令进入地图)
+cl_showfps 1	//屏幕左上角显示实时帧数
+cl_showpos 1	//屏幕左上角显示玩家名、位置坐标、角度、速度(总速度,包括xyz三个轴)
+map sp_a1_intro2	//直接加载指定地图(不保留当前状态)
+restart_level	//重新开始当前地图
+sensitivity 1	//鼠标灵敏度
+disconnect	//断开当前游戏回到主菜单
+ent_fire Targetname(or Classname) input value delay	//进行I/O输出
+ent_fire prop_button Press	//按一下地图中所有类为prop_button的按钮(实体交互)
+ent_fire door_1 Open	//打开名为door_1的门(Open/Close/Toggle)(所有的圆形测试门类名prop_testchamber_door)
+ent_create prop_weighted_cube	//在准星处生成一个重量方块
+ent_create npc_portal_turret_floor	//在准星处生成一个炮塔
+connect 192.168.1.15:27015		//连接到某个主机(后面填IP,默认端口27015,若27015,可省略端口,一般用不上)
+
+vscript(Squirrel语言为底)内容: (单人模式和多人主机可以无需作弊,sv_cheats为0也可以直接使用,而多人模式的客户端在任何情况下都无法使用)
+
+某些函数(控制台无法直接执行脚本,需要搭配script+指令):
+GetPlayer()	//获取单人模式玩家句柄,多人模式不可用
+
+
+例子(script是执行脚本的控制台指令):
+script GetPlayer().SetOrigin(Vector(x,y,z))	//把单人模式玩家传送到指定坐标(需sv_cheats 1)
+script Entities.FindByClassname(null,"prop_weighted_cube").SetOrigin(Vector(x,y,z))	//把某个方块传送到指定坐标
+
+
+
+p2ds 插件自身命令与变量(p2ds 插件注册, 与引擎指令同级, 均可直接执行):
+
+命令:
+p2ds_openui	//切换 UI 弹窗开/关
+p2ds_ui_status	//打印插件全套诊断(接口/绘制路径/聊天状态/命令注册/截图/延迟队列等)
+p2ds_chat_clear	//清空当前对话上下文并开新会话文件(旧会话文件保留为存档)
+p2ds_history	//打印当前记忆里的对话轮次(时间/关卡/发言/回复)
+p2ds_screenshot [名字]	//截图到 p2ds_content\screenshots\<名字>.jpg; 无名字=时间戳命名, 重名自动加 _1/_2; 执行结果会回传实际文件名(配合 <<SEE:>> 看图用, 需要 Flash 模式; Pro 模式下截图没有"给你看"的用途, 一般不需要执行)
+p2ds_snap	//一键截图并自动发送给 AI(与 Snap 按钮相同, 仅 Flash 模式有效; AI 思考中/识图挂起时拒绝)
+p2ds_fetch <url>	//抓取一个网页的正文并作为新消息发给你(与 <<FETCH:网址>> 等价; 优先用 <<FETCH:>>, 用 <<C:p2ds_fetch>> 会多花一轮命令往返)
+p2ds_exit	//安全卸载 p2ds 插件(还原全部 hook 与命令; 会中断我们之间的对话——禁止执行, 见第 5 节)
+p2ds_wait <秒> <指令...>	//延迟执行控制台指令: 秒可为小数(如 0.5); 指令从第 2 个参数之后原样取回, 带空格也无需加引号; 适合"先等一会再执行"的时序
+p2ds_hold <秒> <+/->命令	//持续按键状态: 立即执行 +命令(无符号自动补 '+', 输入 '-' 则先执行 -命令), 游戏模拟时间到达秒数后执行相反符号命令(如 p2ds_hold 1 +forward = 向前走 1 秒; 暂停期间不计时, 是真实游戏时间)
+p2ds_stop	//停止当前模型输出; 自动游玩模式下同时结束自动游玩(恢复普通对话; 任务完成/卡住时可自行 <<C:p2ds_stop>>)
+p2ds_autoplay 0|1	//一键自动游玩开关(2026-08-24): 开启后强制 Flash 模型、独立会话历史、输出结束自动截图观察循环, 玩家首句之后进入循环(玩家可随时按 Esc 暂停打字插话, 消息带 [玩家插话] 前缀); 需玩家明确要求才开启
+p2ds_devmode 0|1	//开发者手动回合制开关(2026-08-29, 运行时不持久化, 默认 0): 1=autoplay 自动观察暂停, AI 回复(含动作)显示给玩家、输入不锁定, 等玩家发消息驱动下一轮(逐步调试用); 0=恢复自动观察闭环
++p2ds_voice / -p2ds_voice	//语音输入(2026-11-14): 玩家按住自己绑的键说话(+), 松手(-)后插件自动识别并发送; 它由键盘触发, 你既不需要也执行不了
+
+变量(控制台直接赋值即可):
+p2ds_model flash|pro	//模型选择: flash(默认)=deepseek-flash, V4.1, 1M 上下文, 自带看图(Snap/自动截图/<<SEE:>> 都能用), 会话历史独立; pro=deepseek-v4-pro, 能力更强但不接受图像输入(<<SEE:>> 会被拒绝); 旧值 vision/3 已并入 flash
+p2ds_key <key>	//DeepSeek API Key(受保护: 控制台只显示 ***PROTECTED***, 你看不到它的值, 也不要尝试读取或打印)
+p2ds_thinking 0|1	//深度思考开关(默认 1)
+p2ds_search 0|1	//联网搜索开关(默认 0; 1 = 服务端自动联网, 回答末尾会附 [来源])
+p2ds_fetch 0|1	//网页抓取开关(默认 1; 1 = 你可以用 <<FETCH:网址>> 让插件抓网页正文, 5 元/1000 次成功请求; 0 = 关闭, 你发了只会收到失败提示)
+p2ds_paintmode 0|1|2	//绘制路径逃生阀(诊断用: 0=auto 默认, 1=强制面板路径, 2=强制 Paint 路径; 一般不要动)
+p2ds_asr 0|1	//语音输入总开关(默认 1; 关掉后 +p2ds_voice 不录音)
+p2ds_asr_send 0|1	//识别完是否直接发送(默认 1 = 直接当提问发给你; 0 = 只填进输入框等玩家改)
+p2ds_asr_max_sec 1..120	//单次录音最长秒数(默认 60, 服务端硬上限 120)
+p2ds_asrbox 0|1	//语音输入悬浮框(默认 1 = 屏幕下方显示"录音中/识别中/识别结果", 0 = 只走控制台)
+p2ds_voice_key <键名>	//说话热键(默认空=未绑定; 引擎键名如 mouse3 / v / f5, 插件自动执行 bind "<键名>" "+p2ds_voice", 按住说话松手识别)
+p2ds_uicolor 0..359|颜色单词	//界面配色色相(默认 230 = 蓝; 0 红 / 60 黄 / 120 绿 / 180 青 / 270 紫 / 300 品红): 玩家说"界面/窗口换个颜色"就改这个, 整套界面(顶部栏/设置弹窗/聊天卡片/自动游玩 HUD)一起变色; 直接写英文颜色词也行(70 多个: red scarlet orange amber yellow lime green teal cyan azure blue indigo violet purple magenta pink rose crimson; 浅色 skyblue lightblue babyblue lavender mint peach coral lemon cream; 深色 navy cobalt denim forest olive gold brown burgundy maroon charcoal; 无彩 gray grey silver white black; 只调浓淡 pale muted vivid deep dark; default/reset = 回默认蓝); 支持小数(四舍五入); 越界的数字和认不出的词会被直接忽视(保持原色, 不会夹成 0 或 359); 命令 p2ds_color 与变量 p2ds_uicolor 规则完全一致
+p2ds_uitone 0..100	//界面配色浓淡(默认 50 = 现在的样子): 0 = 完全去彩(灰/黑白界面), 25 = 很淡, 50 = 现状, 100 = 最浓最深; 玩家说"太艳/太素/要灰一点/要黑白"就改这个(色相不变); 设 0 之后拉回 50 就恢复彩色; 越界或认不出的值一律忽视; 命令 p2ds_color <色相|色词> [浓淡] 能一次改两个, p2ds_color tone 30 只改浓淡
+p2ds_levelbrief 0|1	//进关第一次提问是否自动把该关**描述全文**(最多 8 KB)附在提问末尾(默认 1; 关掉就只能自己 <<RL:>>)

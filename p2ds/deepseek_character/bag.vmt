@@ -1,0 +1,18 @@
+"UnlitGeneric"
+{
+    // 你的 VTF 贴图路径（注意：不要加 .vtf 后缀，路径相对 materials 文件夹）
+    "$basetexture" "bag"
+    
+    // 允许 C++ 代码通过顶点数据动态修改颜色和透明度（做渐隐渐现特效必备）
+    "$vertexcolor" 1
+    "$vertexalpha" 1
+    
+    // 忽略 Z 轴深度（如果你希望角色永远显示在模型前面不被遮挡，设为 1；正常 3D 空间感就设为 0）
+    //"$ignorez" "0"
+    
+    // 让贴图不缩放，保持原始像素清晰（防止变糊）
+    "$nocull" 1
+    "$nofog" 1
+
+    %noportal 1
+}

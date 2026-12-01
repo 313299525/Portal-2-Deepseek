@@ -34,8 +34,12 @@
 // 为什么: 每轮都往请求里塞 40 轮历史, 前缀缓存又只在"头部完全不变"时才命中——
 // 每多一轮就多几千 token 的 miss; 一次性丢 8 条则能让缓存前缀稳定 8 轮, 而不是
 // 每轮都丢掉最旧 1 条、把整段前缀打乱重算
-#define P2DS_MAX_TURNS 16
-#define P2DS_DROP_BATCH 8
+// 2026-11-17 第八十七轮(玩家 m09642 要求"上下文拓宽"): 16 -> 32 轮, 丢批 8 -> 16 条.
+// 为什么不更大: 每轮都把整个窗口整份重发, 而前缀缓存只在"请求头部逐字节不变"时命中 ——
+// 一次性丢 16 条能让缓存前缀稳 16 轮(原来 8 轮), 比每轮丢 1 条重算全前缀便宜得多.
+// 代价: 稳态请求的历史文本约翻倍; 截图不跟着翻倍(另有 g_Frames 卡住, 默认只重挂最近 4 轮).
+#define P2DS_MAX_TURNS 32
+#define P2DS_DROP_BATCH 16
 
 namespace p2dshist {
 
@@ -43,11 +47,18 @@ struct Turn {
     char time[32];       // "2026-08-20 18:30:05"
     char level[96];      // "mainmenu" 或地图名(如 "sp_a1_intro1")
     char player[256];    // 玩家名+坐标+视角角元数据段(如 "player=Chell pos=(1,2,3) ang=(45,-10)"; 可空)
-    char user[16384];    // 用户发言或智能体工具结果(UTF-8, 可多行; 16384 容纳
-                         // "[关卡 地图名.txt 的描述]\n" 前缀 + 满 8KB 关卡描述)
+    char user[40960];    // 用户发言或智能体工具结果(UTF-8, 可多行; 第八十七轮 16384 -> 40960:
+                         // 问题尾部现在会附带关卡描述(<=16K) + 地图名清单(<=4K) + 实体常识(<=8K),
+                         // 原来那个 16384 会把附件尾部静默截断(预算: 16K + 4K + 8K + 表头约
+                         // 1.2K, 合计不到 30K, 40960 留了约 10K 余量).
     char assistant[24576];// DeepSeek 回复(UTF-8, 可多行). 2026-11-14 (v0.5.0): 2048 -> 24576,
                           // 与 p2dsnet::g_ChatReply 同尺寸——2048 只够约 680 个汉字, 半句话
                           // 存进历史后下一轮模型会接着残句往下说
+    // v0.6.0 (2026-11-14, 多帧历史): 这一轮提问时挂的截图**本地完整路径**(空 = 没挂图).
+    // 发请求时把最近几轮的图一起塞回去(见 P2dsUI 的 AskDeepSeek), 模型才有连续画面感;
+    // **不写进会话文件**——重启后历史图只是文件名, 磁盘上的 jpg 仍在 screenshots\\ 里
+    // (<<SEE:>> 仍能凭文件名回看)。
+    char image[MAX_PATH];
 };
 
 // 初始化: 设置会话目录并加载最新会话的最后若干轮次. 失败返回 false(插件继续可用).
@@ -63,13 +74,24 @@ bool Init(const char* convDir, bool visionMode = false, bool autoplayMode = fals
 // 当前内存中的轮次数(0 = 最旧)
 int TurnCount();
 
+// 累计被丢弃出内存窗口的旧轮次数(2026-11-17, 第八十六轮).
+// 为什么需要: 关卡描述只附在"本关第一次提问"的提问尾部, 而内存窗口只有
+// P2DS_MAX_TURNS(=16) 轮, 满了一次丢 P2DS_DROP_BATCH(=8) 轮(第八十七轮起改为 32 / 16)——
+// 那一轮滚出窗口后
+// 模型就再也看不到描述, 而 g_LevelBriefLevel 会让插件以为"已经附过".
+// 玩家 m09469 实测: 94 轮的自动游玩会话里只有前 13 轮带描述, 之后 80 多轮在盲走
+// (会话文件 conv_autoplay_20261117_125654.txt, 描述出现在第 4 轮, 文件共 94 轮).
+// 调用方(AskDeepSeek)用这个计数判断"我附的那一轮是否已被丢掉", 丢掉就再附一份.
+int TurnsDropped();
+
 // 按时间顺序取轮次
 const Turn* GetTurn(int index);
 
 // 开始一轮提问: 冻结元数据与用户发言(发请求前调用).
 // metaPlayer = 玩家名+坐标段(可空; 见 BuildMeta). 元数据冻结后保持不变.
+// image = 本轮提问挂的截图完整路径(可空; v0.6.0 多帧历史用, 只在内存里, 不落盘)
 bool BeginTurn(const char* metaTime, const char* metaLevel, const char* metaPlayer,
-               const char* user);
+               const char* user, const char* image = nullptr);
 
 // 完成一轮: 存入内存并追加进会话文件(收到回复后调用). 无进行中的轮次时返回 false.
 bool CompleteTurn(const char* assistant);

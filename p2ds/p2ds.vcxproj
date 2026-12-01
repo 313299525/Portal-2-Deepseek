@@ -70,10 +70,10 @@
       <EnableUAC>false</EnableUAC>
     </Link>
     <PreBuildEvent>
-      <Command>powershell -NoProfile -ExecutionPolicy Bypass -File "$(ProjectDir)gen_prompt.ps1" "$(ProjectDir)assets\system_prompt.txt" "$(ProjectDir)src\P2dsPromptData.hpp"&#xD;&#xA;powershell -NoProfile -ExecutionPolicy Bypass -File "$(ProjectDir)gen_levels.ps1" "$(ProjectDir)assets\level_description" "$(ProjectDir)src\P2dsLevelData.hpp"</Command>
+      <Command>powershell -NoProfile -ExecutionPolicy Bypass -File "$(ProjectDir)gen_prompt.ps1" "$(ProjectDir)assets\prompt\system_prompt.txt" "$(ProjectDir)src\P2dsPromptData.hpp"&#xD;&#xA;powershell -NoProfile -ExecutionPolicy Bypass -File "$(ProjectDir)gen_levels.ps1" "$(ProjectDir)assets\level_description" "$(ProjectDir)src\P2dsLevelData.hpp"</Command>
     </PreBuildEvent>
     <PostBuildEvent>
-      <Command>if exist "D:\SteamLibrary\steamapps\common\Portal 2\portal2.exe" copy /Y "$(TargetPath)" "D:\SteamLibrary\steamapps\common\Portal 2\p2ds.dll"&#xD;&#xA;if errorlevel 1 (echo [p2ds] DLL copy failed - is Portal 2 already running? close it, then rebuild) else (if exist "D:\SteamLibrary\steamapps\common\Portal 2\portal2.exe" start "" "D:\SteamLibrary\steamapps\common\Portal 2\portal2.exe" -hijack -allowmultiple -novid -highpriority -nojoy -freq 240 -console -preload +fps_max 100 -lang schinese +plugin_load p2ds)</Command>
+      <Command>if exist "D:\SteamLibrary\steamapps\common\Portal 2\portal2.exe" copy /Y "$(TargetPath)" "D:\SteamLibrary\steamapps\common\Portal 2\p2ds.dll"&#xD;&#xA;if errorlevel 1 (echo [p2ds] DLL copy failed - is Portal 2 already running? close it, then rebuild) else (if exist "D:\SteamLibrary\steamapps\common\Portal 2\portal2.exe" start "" "D:\SteamLibrary\steamapps\common\Portal 2\portal2.exe" -hijack -allowmultiple -novid -highpriority -nojoy -freq 240 -console -condebug -allowspectators -preload -netconport 10000 +fps_max 100 -lang schinese +plugin_load p2ds)</Command>
     </PostBuildEvent>
   </ItemDefinitionGroup>
   <ItemDefinitionGroup Condition="'$(Configuration)|$(Platform)'=='Release|Win32'">
@@ -100,10 +100,10 @@
       <EnableUAC>false</EnableUAC>
     </Link>
     <PreBuildEvent>
-      <Command>powershell -NoProfile -ExecutionPolicy Bypass -File "$(ProjectDir)gen_prompt.ps1" "$(ProjectDir)assets\system_prompt.txt" "$(ProjectDir)src\P2dsPromptData.hpp"&#xD;&#xA;powershell -NoProfile -ExecutionPolicy Bypass -File "$(ProjectDir)gen_levels.ps1" "$(ProjectDir)assets\level_description" "$(ProjectDir)src\P2dsLevelData.hpp"</Command>
+      <Command>powershell -NoProfile -ExecutionPolicy Bypass -File "$(ProjectDir)gen_prompt.ps1" "$(ProjectDir)assets\prompt\system_prompt.txt" "$(ProjectDir)src\P2dsPromptData.hpp"&#xD;&#xA;powershell -NoProfile -ExecutionPolicy Bypass -File "$(ProjectDir)gen_levels.ps1" "$(ProjectDir)assets\level_description" "$(ProjectDir)src\P2dsLevelData.hpp"</Command>
     </PreBuildEvent>
     <PostBuildEvent>
-      <Command>if exist "D:\SteamLibrary\steamapps\common\Portal 2\portal2.exe" copy /Y "$(TargetPath)" "D:\SteamLibrary\steamapps\common\Portal 2\p2ds.dll"&#xD;&#xA;if errorlevel 1 (echo [p2ds] DLL copy failed - is Portal 2 already running? close it, then rebuild) else (if exist "D:\SteamLibrary\steamapps\common\Portal 2\portal2.exe" start "" "D:\SteamLibrary\steamapps\common\Portal 2\portal2.exe" -hijack -allowmultiple -novid -highpriority -nojoy -freq 240 -console -preload +fps_max 100 -lang schinese +plugin_load p2ds)</Command>
+      <Command>if exist "D:\SteamLibrary\steamapps\common\Portal 2\portal2.exe" copy /Y "$(TargetPath)" "D:\SteamLibrary\steamapps\common\Portal 2\p2ds.dll"&#xD;&#xA;if errorlevel 1 (echo [p2ds] DLL copy failed - is Portal 2 already running? close it, then rebuild) else (if exist "D:\SteamLibrary\steamapps\common\Portal 2\portal2.exe" start "" "D:\SteamLibrary\steamapps\common\Portal 2\portal2.exe" -hijack -allowmultiple -novid -highpriority -nojoy -freq 240 -console -condebug -allowspectators -preload -netconport 10000 +fps_max 100 -lang schinese +plugin_load p2ds)</Command>
     </PostBuildEvent>
   </ItemDefinitionGroup>
   <ItemGroup>
@@ -123,6 +123,34 @@
     <ClInclude Include="src\P2dsNet.hpp" />
     <ClInclude Include="src\P2dsVoice.hpp" />
     <ClInclude Include="src\P2dsAsr.hpp" />
+    <ClInclude Include="src\P2dsCrash.hpp" />
+    <ClInclude Include="src\P2dsUnlock.hpp" />
+    <ClInclude Include="src\P2dsVtf.hpp" />
+  </ItemGroup>
+  <ItemGroup>
+    <None Include="src\ui\P2dsUi_00_Prelude.inc" />
+    <None Include="src\ui\P2dsUi_01_State.inc" />
+    <None Include="src\ui\P2dsUi_02_Utils.inc" />
+    <None Include="src\ui\P2dsUi_03_Scale.inc" />
+    <None Include="src\ui\P2dsUi_04_Data.inc" />
+    <None Include="src\ui\P2dsUi_05_Settings.inc" />
+    <None Include="src\ui\P2dsUi_06_Keybind.inc" />
+    <None Include="src\ui\P2dsUi_07_Input.inc" />
+    <None Include="src\ui\P2dsUi_08_Draw.inc" />
+    <None Include="src\ui\P2dsUi_09_Hooks.inc" />
+    <None Include="src\ui\P2dsUi_10_Commands.inc" />
+    <None Include="src\ui\P2dsUi_11_HudChat.inc" />
+    <None Include="src\ui\P2dsUi_12_ChatInput.inc" />
+    <None Include="src\ui\P2dsUi_13_Level.inc" />
+    <None Include="src\ui\P2dsUi_14_Sprite.inc" />
+    <None Include="src\ui\P2dsUi_15_Hud.inc" />
+    <None Include="src\ui\P2dsUi_16_ChatFlow.inc" />
+    <None Include="src\ui\P2dsUi_17_AutoPlay.inc" />
+    <None Include="src\ui\P2dsUi_18_Screenshot.inc" />
+    <None Include="src\ui\P2dsUi_19_ConVars.inc" />
+    <None Include="src\ui\P2dsUi_20_Public.inc" />
+    <None Include="src\ui\P2dsUi_21_Init.inc" />
+    <None Include="src\ui\P2dsUi_22_Shutdown.inc" />
   </ItemGroup>
   <ItemGroup>
     <ClCompile Include="src\p2ds.cpp" />
@@ -133,6 +161,9 @@
     <ClCompile Include="src\ChatHistory.cpp" />
     <ClCompile Include="src\FileAgent.cpp" />
     <ClCompile Include="src\PlayerMeta.cpp" />
+    <ClCompile Include="src\P2dsCrash.cpp" />
+    <ClCompile Include="src\P2dsUnlock.cpp" />
+    <ClCompile Include="src\P2dsVtf.cpp" />
     <ClCompile Include="pch.cpp">
       <PrecompiledHeader Condition="'$(Configuration)|$(Platform)'=='Debug|Win32'">Create</PrecompiledHeader>
       <PrecompiledHeader Condition="'$(Configuration)|$(Platform)'=='Release|Win32'">Create</PrecompiledHeader>

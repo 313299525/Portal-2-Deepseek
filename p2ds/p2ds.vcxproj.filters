@@ -9,6 +9,10 @@
       <UniqueIdentifier>{93995380-89BD-4b04-88EB-625FBE52EBFB}</UniqueIdentifier>
       <Extensions>h;hh;hpp;hxx;h++;hm;inl;inc;ipp;xsd</Extensions>
     </Filter>
+    <Filter Include="UI 片段">
+      <UniqueIdentifier>{B1C0DE00-1111-4A5A-9E7C-2F0A5B7C31D4}</UniqueIdentifier>
+      <Extensions>inc</Extensions>
+    </Filter>
     <Filter Include="资源文件">
       <UniqueIdentifier>{67DA6AB6-F800-4c08-8B7A-83BB121AAD01}</UniqueIdentifier>
       <Extensions>rc;ico;cur;bmp;dlg;rc2;rct;bin;rgs;gif;jpg;jpeg;jpe;resx;tiff;tif;png;wav;mfcribbon-ms</Extensions>
@@ -57,6 +61,86 @@
     <ClInclude Include="src\P2dsNet.hpp">
       <Filter>头文件</Filter>
     </ClInclude>
+    <ClInclude Include="src\P2dsCrash.hpp">
+      <Filter>头文件</Filter>
+    </ClInclude>
+    <ClInclude Include="src\P2dsUnlock.hpp">
+      <Filter>头文件</Filter>
+    </ClInclude>
+    <ClInclude Include="src\P2dsVtf.hpp">
+      <Filter>头文件</Filter>
+    </ClInclude>
+  </ItemGroup>
+  <ItemGroup>
+    <None Include="src\ui\P2dsUi_00_Prelude.inc">
+      <Filter>UI 片段</Filter>
+    </None>
+    <None Include="src\ui\P2dsUi_01_State.inc">
+      <Filter>UI 片段</Filter>
+    </None>
+    <None Include="src\ui\P2dsUi_02_Utils.inc">
+      <Filter>UI 片段</Filter>
+    </None>
+    <None Include="src\ui\P2dsUi_03_Scale.inc">
+      <Filter>UI 片段</Filter>
+    </None>
+    <None Include="src\ui\P2dsUi_04_Data.inc">
+      <Filter>UI 片段</Filter>
+    </None>
+    <None Include="src\ui\P2dsUi_05_Settings.inc">
+      <Filter>UI 片段</Filter>
+    </None>
+    <None Include="src\ui\P2dsUi_06_Keybind.inc">
+      <Filter>UI 片段</Filter>
+    </None>
+    <None Include="src\ui\P2dsUi_07_Input.inc">
+      <Filter>UI 片段</Filter>
+    </None>
+    <None Include="src\ui\P2dsUi_08_Draw.inc">
+      <Filter>UI 片段</Filter>
+    </None>
+    <None Include="src\ui\P2dsUi_09_Hooks.inc">
+      <Filter>UI 片段</Filter>
+    </None>
+    <None Include="src\ui\P2dsUi_10_Commands.inc">
+      <Filter>UI 片段</Filter>
+    </None>
+    <None Include="src\ui\P2dsUi_11_HudChat.inc">
+      <Filter>UI 片段</Filter>
+    </None>
+    <None Include="src\ui\P2dsUi_12_ChatInput.inc">
+      <Filter>UI 片段</Filter>
+    </None>
+    <None Include="src\ui\P2dsUi_13_Level.inc">
+      <Filter>UI 片段</Filter>
+    </None>
+    <None Include="src\ui\P2dsUi_14_Sprite.inc">
+      <Filter>UI 片段</Filter>
+    </None>
+    <None Include="src\ui\P2dsUi_15_Hud.inc">
+      <Filter>UI 片段</Filter>
+    </None>
+    <None Include="src\ui\P2dsUi_16_ChatFlow.inc">
+      <Filter>UI 片段</Filter>
+    </None>
+    <None Include="src\ui\P2dsUi_17_AutoPlay.inc">
+      <Filter>UI 片段</Filter>
+    </None>
+    <None Include="src\ui\P2dsUi_18_Screenshot.inc">
+      <Filter>UI 片段</Filter>
+    </None>
+    <None Include="src\ui\P2dsUi_19_ConVars.inc">
+      <Filter>UI 片段</Filter>
+    </None>
+    <None Include="src\ui\P2dsUi_20_Public.inc">
+      <Filter>UI 片段</Filter>
+    </None>
+    <None Include="src\ui\P2dsUi_21_Init.inc">
+      <Filter>UI 片段</Filter>
+    </None>
+    <None Include="src\ui\P2dsUi_22_Shutdown.inc">
+      <Filter>UI 片段</Filter>
+    </None>
   </ItemGroup>
   <ItemGroup>
     <ClCompile Include="src\p2ds.cpp">
@@ -72,6 +156,15 @@
       <Filter>源文件</Filter>
     </ClCompile>
     <ClCompile Include="src\FileAgent.cpp">
+      <Filter>源文件</Filter>
+    </ClCompile>
+    <ClCompile Include="src\P2dsCrash.cpp">
+      <Filter>源文件</Filter>
+    </ClCompile>
+    <ClCompile Include="src\P2dsUnlock.cpp">
+      <Filter>源文件</Filter>
+    </ClCompile>
+    <ClCompile Include="src\P2dsVtf.cpp">
       <Filter>源文件</Filter>
     </ClCompile>
     <ClCompile Include="src\PlayerMeta.cpp">
