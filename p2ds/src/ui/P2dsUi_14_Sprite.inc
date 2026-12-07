@@ -26,8 +26,8 @@ bool  g_SpriteTexReady = false;
 // 它的 SetSpriteModeAndSave 要读"摆过没有"; 与 g_SpriteOn 同一个原因).
 float g_SpriteHeight   = P2DS_SPRITE_H_DEFAULT;
 float g_SpriteFov      = P2DS_SPRITE_FOV_DEFAULT;
-char  g_SpriteMat[P2DS_SPRITE_MAT_MAX]       = "materials/bag.vmt";
-char  g_SpriteMatEngine[P2DS_SPRITE_MAT_MAX] = "bag.vmt";   // 引擎侧写法(去掉 materials\ 前缀); 现在只用于日志与诊断
+char  g_SpriteMat[P2DS_SPRITE_MAT_MAX]       = "materials/moyu.vmt";
+char  g_SpriteMatEngine[P2DS_SPRITE_MAT_MAX] = "moyu.vmt";  // 引擎侧写法(去掉 materials\ 前缀); 现在只用于日志与诊断
 char  g_SpriteTexMode[16] = "";              // 纹理来源: "decode"(自解码) / "vmt"(引擎装载)
 bool  g_SpriteFlip = false;                  // 上下翻转(导出器行序反了就打开)
 bool  g_SpriteLoadFailed = false;            // 装载失败过就锁住, 不然每帧重试会把控制台刷爆
@@ -59,7 +59,7 @@ bool SpritePlaceInFront(float dist);
 // 32 条 = 32 张纹理 + 32 次 DrawTexturedRect, 仍是可接受的量级(见 docs/历史变更记录.md 第八十轮).
 #define P2DS_SPRITE_BANDS_MAX   32
 // 第八十轮: 默认值也从 8 提到 16(玩家要求更细), 上限 32.
-#define P2DS_SPRITE_BANDS_DEF   16
+#define P2DS_SPRITE_BANDS_DEF   24
 // 第百零七轮: 默认从 120 改成 0 = 不按时间节流, 每帧都可以重算 —— 真正的省法是下面
 // SpriteUpdateOcclusion 里的变化检测(相机和精灵都没动时一条射线都不打). 以前 120 Hz
 // 是为了硬压 48 条射线/帧的开销, 结果站着不动也每秒白打 5760 条.
@@ -91,6 +91,11 @@ int   g_SpriteBandCount   = 0;         // 当前纹理实际切了几条(0 = 整
 int   g_SpriteBandTex[P2DS_SPRITE_BANDS_MAX] =
     { -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1 };
 bool  g_SpriteBandVis[P2DS_SPRITE_BANDS_MAX] = { true };
+// 第百六十二轮(玩家 m02624: "横着一条一条的台阶/硬边" + "精灵盖在墙上"): 每条带的遮挡不再只有
+// "画/不画"两态 —— 用 5 条射线算出 0..255 的不透明度, 硬边就变成渐变; 贴墙那段也会半透明,
+// 而不是整块盖在墙上.
+unsigned char g_SpriteBandAlpha[P2DS_SPRITE_BANDS_MAX] = { 255 };
+unsigned char g_SpriteBandWant[P2DS_SPRITE_BANDS_MAX]  = { 255 };   // 射线算出的目标不透明度(每 33 ms 才更新)
 // 第九十七轮: 全部条带都被遮挡剔除时, 只在"刚变成全遮"那一下打一行日志(否则 20 Hz 会刷屏).
 float g_SpriteLastFrac  = 1.0f;      // 最近一次 trace 的 fraction(1 = 一路通, <1 = 中途撞到东西)
 int   g_SpriteLastSolid = 0;         // 最近一次 trace 的 startsolid
@@ -129,6 +134,17 @@ float g_SpriteFollowDist   = 200.0f;   // 模式 1/3 的正前方距离(世界�
 float g_SpriteFollowSmooth = 0.0f;     // 0 = 每帧硬贴; >0 = 每秒逼近的比例(越大跟得越紧)
 float g_SpriteFollowOff[3] = { 0.0f, 0.0f, 0.0f };  // 模式 2 的相对偏移(开启那一刻从当前位置算)
 bool  g_SpriteFollowOffOk  = false;
+// 第百六十五轮(玩家 m03660「贴精灵特别近的时候 视角稍微动一下 精灵会扭曲」): 近距离限制.
+// 立牌是按"一条带一个屏幕包围盒/一张梯形"拼的, 贴到脸上时一条带的两条边在屏幕上差出几十像素,
+// 包围盒互相压叠 => 看起来就是扭曲. 这个值 = 精灵包围球表面与眼睛至少留多少世界单位(0 = 关).
+float g_SpriteNearMin      = 24.0f;
+int   g_SpriteNearClamps    = 0;      // 累计被推开的帧数(诊断用, 不进存档)
+// 第百六十六轮(玩家 m03780): 本体不透明度 80%, 外加"越近越淡"的近距离渐变.
+// 渐变只按绘制距离算(用的是被 nearmin 推过之后的 spos), 所以贴到脸上时会停在最淡那一档而不是淡到看不见.
+int   g_SpriteOpacity         = 80;      // 本体不透明度(%), 100 = 原来的样子
+float g_SpriteFadeStart     = 180.0f;  // 眼睛到它的距离小于这个值开始变淡(世界单位)
+float g_SpriteFadeEnd       = 72.0f;   // 到这个距离变到最淡
+int   g_SpriteFadeFloor     = 30;      // 最淡时保留 base 的百分之多少(0 = 什么都不画)
 DWORD g_SpriteFollowTick0  = 0;        // 上一次 tick 的时刻(算 dt)     // 当前这一帧是不是"一条都没画"
 // ---- 第一百零二轮(玩家 m01953): 恐怖跟随(SCP-173 / 哭泣天使) -------------------
 // 玩家原话: "玩家视角中没有 sprite 时, 将传送到玩家附近看不见的地方". 就是那套
@@ -331,8 +347,10 @@ bool SpriteCopyCStr(const void* src, char* out, size_t cap) {
 
 // 表面判定: 1 = 透明(不挡), 0 = 不透明(挡), -1 = 判不出来(调用方按挡处理)
 int SpriteSurfaceVerdict(const char* matName, unsigned int flags) {
-    // SURF_SKY 0x4 / SURF_WARP 0x8(水面扭曲) / SURF_TRANS 0x10 / SURF_NODRAW 0x80
-    if (flags & (0x4u | 0x8u | 0x10u | 0x80u)) return 1;
+    // SURF_SKY 0x4 / SURF_WARP 0x8(水面扭曲) / SURF_TRANS 0x10.
+    // 第百六十二轮第三批(玩家 m02724 "有些判断不对"): SURF_NODRAW 0x80 以前被算成透明 —— 错的:
+    // nodraw 只是"引擎不画这个面", 它照样挡人(func_brush 用 nodraw 做的隐形墙就是典型).
+    if (flags & (0x4u | 0x8u | 0x10u)) return 1;
     static const char* const kSoft[] = {
         "glass", "window", "warp", "water", "goo", "slime", "refract", "puddle",
         "transparent", "grate", "fence", "chainlink", "chain_link", "screen", "energy"
@@ -341,13 +359,15 @@ int SpriteSurfaceVerdict(const char* matName, unsigned int flags) {
         "metal", "concrete", "brick", "tile", "wall", "rock", "wood", "plaster",
         "block", "girder", "pipe", "stone", "steel", "panel"
     };
-    for (int i = 0; i < static_cast<int>(sizeof(kSoft) / sizeof(kSoft[0])); ++i) {
-        if (NameContains(matName, kSoft[i])) return 1;
-    }
+    // 硬表先跑: 以前软表先跑, "metal_grate" 先命中 "grate" -> 实心金属格栅被判透明.
+    // 材质名里同时出现两种词时, 实心词更能代表它到底是什么.
     for (int i = 0; i < static_cast<int>(sizeof(kHard) / sizeof(kHard[0])); ++i) {
         if (NameContains(matName, kHard[i])) return 0;
     }
-    return -1;       // 名字判不出来 -> 调用方按挡处理(材质测试那条路已删: 没有命令能打开它)
+    for (int i = 0; i < static_cast<int>(sizeof(kSoft) / sizeof(kSoft[0])); ++i) {
+        if (NameContains(matName, kSoft[i])) return 1;
+    }
+return -1;       // 名字判不出来 -> 调用方按挡处理(材质测试那条路已删: 没有命令能打开它)
 }
 
 // 每种表面只记一行日志(上限 16 种), 免得每帧刷屏; 同时把最近一次命中存下来给状态页.
@@ -416,30 +436,47 @@ const char* SpriteOccEntName() {
 bool SpriteSegmentBlocked(const float* from, const float* to) {
     if (!g_SpriteTrace || !g_SpriteTraceRay || g_SpriteOccDisable) return false;
     if (g_SpriteOccEnt > 0) SpriteRefreshPlayerEnts();
-    alignas(16) P2dsRayT ray;
-    memset(&ray, 0, sizeof(ray));
-    ray.start.x = from[0];
-    ray.start.y = from[1];
-    ray.start.z = from[2];
-    ray.delta.x = to[0] - from[0];
-    ray.delta.y = to[1] - from[1];
-    ray.delta.z = to[2] - from[2];
-    ray.isRay   = true;
-    ray.isSwept = true;
-    P2dsWorldTraceFilter filter;
-    alignas(8) unsigned char traceBuf[160];
-    memset(traceBuf, 0, sizeof(traceBuf));
-    if (!SpriteCallTraceRay(g_SpriteTrace, &ray, g_SpriteTraceMask, &filter, traceBuf)) return false;
-    float fraction = 1.0f;
-    memcpy(&fraction, traceBuf + 44, sizeof(fraction));
-    const unsigned char startsolid = traceBuf[55];
-    g_SpriteLastFrac  = fraction;
-    g_SpriteLastSolid = (int)startsolid;
-    ++g_SpriteOccCalls;
-    if (fraction >= 0.999f && startsolid == 0) return false;
-    // 第百二十一轮: 打到东西之后再看它是不是透明的(玻璃/水/栅栏不挡)
-    if (SpriteOccHitTransparent(traceBuf)) return false;
-    return true;
+    // 第百六十二轮第二批(玩家 m02712 "前面是个透明贴图 而后面是个墙 他好像也会显示"):
+    // 以前"第一个命中是透明的"就直接 return false —— 于是透明的玻璃/贴花/天空盒之后的墙永远查不到,
+    // 精灵就整块盖在墙上. 现在透明命中只算"穿过这一层", 从命中点往后挪半个单位继续查, 最多 4 层.
+    float cur[3] = { from[0], from[1], from[2] };
+    for (int pass = 0; pass < 4; ++pass) {
+        alignas(16) P2dsRayT ray;
+        memset(&ray, 0, sizeof(ray));
+        ray.start.x = cur[0];
+        ray.start.y = cur[1];
+        ray.start.z = cur[2];
+        ray.delta.x = to[0] - cur[0];
+        ray.delta.y = to[1] - cur[1];
+        ray.delta.z = to[2] - cur[2];
+        ray.isRay   = true;
+        ray.isSwept = true;
+        P2dsWorldTraceFilter filter;
+        alignas(8) unsigned char traceBuf[160];
+        memset(traceBuf, 0, sizeof(traceBuf));
+        if (!SpriteCallTraceRay(g_SpriteTrace, &ray, g_SpriteTraceMask, &filter, traceBuf)) return false;
+        float fraction = 1.0f;
+        memcpy(&fraction, traceBuf + 44, sizeof(fraction));
+        const unsigned char startsolid = traceBuf[55];
+        g_SpriteLastFrac  = fraction;
+        g_SpriteLastSolid = (int)startsolid;
+        ++g_SpriteOccCalls;
+        if (fraction >= 0.999f && startsolid == 0) return false;
+        // 打到东西之后再看它是不是透明的(玻璃/水/栅栏不挡)
+        if (!SpriteOccHitTransparent(traceBuf)) return true;
+        // 透明层: 沿这条线往后挪过命中点再查下一层
+        const float dx = to[0] - cur[0];
+        const float dy = to[1] - cur[1];
+        const float dz = to[2] - cur[2];
+        const float len = sqrtf(dx * dx + dy * dy + dz * dz);
+        if (len < 1.0f) return false;
+        const float step = fraction * len + 0.5f;
+        if (step >= len) return false;
+        cur[0] += dx * (step / len);
+        cur[1] += dy * (step / len);
+        cur[2] += dz * (step / len);
+    }
+    return false;   // 连穿 4 层透明都没碰到实体: 当没挡(与旧行为一致)
 }
 
 // 第百零七轮: 上一拍算遮挡时用的输入(眼睛 / 精灵脚下 / 右向量 / 世界尺寸 / 带数).
@@ -478,11 +515,44 @@ bool SpriteOccMoved3(const float* a, const float* b) {
 
 // 重算每条带的可见性. 两道闸: ① g_SpriteOccHz > 0 时的时间节流 ② 输入没变化就整拍跳过.
 // eye = 眼睛世界坐标; pos = 精灵脚下; right = 相机右向量; worldW/worldH = 精灵世界尺寸.
+// 每帧推进一次(与射线的 33 ms 节流无关): 变暗 tau 18 ms / 变亮 tau 35 ms,
+// 95% 分别约 55 ms 与 105 ms 收完 —— 眼睛基本看不出"一块一块地变".
+void SpriteBandFadeTick() {
+    static ULONGLONG s_FadeLast = 0;
+    const ULONGLONG now = GetTickCount64();
+    if (s_FadeLast == 0) { s_FadeLast = now; return; }
+    float dt = (float)((double)(now - s_FadeLast) / 1000.0);
+    s_FadeLast = now;
+    if (dt <= 0.0f) return;
+    if (dt > 0.10f) dt = 0.10f;                 // 卡了一帧(切图/暂停)不要一次跳完
+    for (int i = 0; i < P2DS_SPRITE_BANDS_MAX; ++i) {
+        const int want = g_SpriteBandWant[i];
+        const int cur  = g_SpriteBandAlpha[i];
+        if (cur == want) {
+            if (g_SpriteBandVis[i] != (cur >= 24)) g_SpriteBandVis[i] = (cur >= 24);
+            continue;
+        }
+        const float tau = (want < cur) ? 0.018f : 0.035f;
+        const float k   = 1.0f - expf(-dt / tau);
+        int v = (int)((float)cur + ((float)want - (float)cur) * k + 0.5f);
+        if (v < 0) v = 0;
+        if (v > 255) v = 255;
+        // 收尾: 差 2 以内直接贴到目标, 免得永远差一点点
+        if (want > cur && want - v <= 2) v = want;
+        if (want < cur && v - want <= 2) v = want;
+        g_SpriteBandAlpha[i] = (unsigned char)v;
+        g_SpriteBandVis[i]   = (v >= 24);
+    }
+}
+
 void SpriteUpdateOcclusion(const float* eye, const float* pos, const float* right,
                            float worldW, float worldH) {
     const int bands = (g_SpriteBandCount > 0) ? g_SpriteBandCount : P2DS_SPRITE_BANDS_DEF;
     if (!g_SpriteOcc || !g_SpriteTrace || !g_SpriteTraceRay || g_SpriteOccDisable) {
-        for (int i = 0; i < P2DS_SPRITE_BANDS_MAX; ++i) g_SpriteBandVis[i] = true;
+        for (int i = 0; i < P2DS_SPRITE_BANDS_MAX; ++i) {
+            g_SpriteBandVis[i]   = true;
+            g_SpriteBandAlpha[i] = 255;
+        }
         g_SpriteAllCulled = false;
         s_OccHad = false;
         return;
@@ -503,26 +573,33 @@ void SpriteUpdateOcclusion(const float* eye, const float* pos, const float* righ
         ++g_SpriteOccSkips;                        // 什么都没动: 上一拍的结果就是这一拍的
         return;
     }
-    static const float kSide[3] = { -0.35f, 0.0f, 0.35f };
+    // 第百六十二轮: 5 条射线(更细的横向轮廓)算出这条带"有多少是通的", 换成 0..255 的不透明度.
+    // 台阶之所以是台阶, 是因为以前一条带只有两态; 现在边界那几条带各有自己的透明度, 看上去是渐变.
+    static const float kSide[5] = { -0.5f, -0.25f, 0.0f, 0.25f, 0.5f };
     for (int i = 0; i < bands && i < P2DS_SPRITE_BANDS_MAX; ++i) {
         // i = 0 是最上面那一条
         const float t  = ((float)i + 0.5f) / (float)bands;
         const float wz = pos[2] + worldH * (1.0f - t);
         int clear = 0;
-        for (int s = 0; s < 3; ++s) {
+        for (int s = 0; s < 5; ++s) {
             float to[3];
             to[0] = pos[0] + right[0] * worldW * kSide[s];
             to[1] = pos[1] + right[1] * worldW * kSide[s];
             to[2] = wz;
             if (!SpriteSegmentBlocked(eye, to)) ++clear;
         }
-        const bool raw = (clear * 2 >= 3);         // 过半通 = 这条带应该画
-        if (raw != g_SpriteBandVis[i] && raw == (s_OccRawPrev[i] != 0)) {
-            g_SpriteBandVis[i] = raw;              // 连续两拍同向才改, 单拍抖动被吃掉
-        }
-        s_OccRawPrev[i] = raw ? 1 : 0;
+        const int want = clear * 255 / 5;          // 0 = 整条被挡, 255 = 整条通
+        // 玩家 m02820「能不能让渐变再快一点 尽量看不出瑕疵」: 平滑不再在这里按"每拍固定比例"做,
+        // 改成只记目标值, 由每帧的 SpriteBandFadeTick 按时间常数推进(帧率越高越快, 且与 33 ms
+        // 的射线节流脱钩). 原来一拍一个台阶, 帧率一高反而更慢.
+        g_SpriteBandWant[i]  = (unsigned char)want;
+        g_SpriteBandVis[i]   = (want >= 24);        // 低于这个值就当"看不见"(统计与整体剔除都用它)
+        s_OccRawPrev[i]      = (unsigned char)(want >> 4);
     }
-    for (int i = bands; i < P2DS_SPRITE_BANDS_MAX; ++i) g_SpriteBandVis[i] = true;
+    for (int i = bands; i < P2DS_SPRITE_BANDS_MAX; ++i) {
+        g_SpriteBandVis[i]   = true;
+        g_SpriteBandAlpha[i] = 255;
+    }
 
     // 第九十七轮(玩家 m01079 "sprite 不见了"): 一条带都没剩下时说明整块精灵被墙/地板挡穿,
     // 光看屏幕分不清是"没画"还是"被剔掉", 所以在切换成全遮的那一刻打一行, 附带 trace 的证据.
@@ -563,8 +640,9 @@ bool SpriteUploadBands(const unsigned char* rgba, int w, int h) {
     if (bands > 0 && h < bands * 2) bands = 0;      // 图太矮, 切了也是一堆糊条
     if (bands == 0) return false;
     for (int i = 0; i < P2DS_SPRITE_BANDS_MAX; ++i) {
-        g_SpriteBandTex[i] = -1;
-        g_SpriteBandVis[i] = true;
+        g_SpriteBandTex[i]   = -1;
+        g_SpriteBandVis[i]   = true;
+        g_SpriteBandAlpha[i] = 255;
     }
     const size_t rowBytes = (size_t)w * 4;
     for (int i = 0; i < bands; ++i) {
@@ -632,18 +710,28 @@ void SpriteGameRoot(char* out, size_t cap) {
 }
 
 // 在游戏目录里找一个材料文件: rel 形如 "materials/bag.vmt"(斜杠随意).
-// 搜索顺序: portal2_dlc3 -> portal2 -> portal2_dlc1 -> portal2_dlc2.
+// 搜索顺序: p2ds_content(插件自己的目录, 最高优先) -> portal2_dlc3 -> portal2 -> portal2_dlc1 -> portal2_dlc2.
 bool SpriteFindFile(const char* rel, char* out, size_t cap) {
     out[0] = 0;
-    char root[MAX_PATH] = {0};
-    SpriteGameRoot(root, sizeof(root));
-    if (!root[0]) return false;
-    static const char* kDirs[4] = {"portal2_dlc3\\", "portal2\\", "portal2_dlc1\\", "portal2_dlc2\\"};
     char norm[P2DS_SPRITE_MAT_MAX * 2];
     snprintf(norm, sizeof(norm), "%s", rel ? rel : "");
     for (char* p = norm; *p; ++p) {
         if (*p == '/') *p = '\\';
     }
+    // 第百七十六轮(玩家 m04260「加一个我们自己创建的插件文件夹 并且权限最高」): 插件目录排第一.
+    // 路径 = <游戏目录>\p2ds_content\materials\...; 好处是玩家换贴图不用碰游戏文件, 也不会被游戏更新覆盖.
+    if (g_ContentDir[0] && norm[0]) {
+        char mine[MAX_PATH];
+        snprintf(mine, sizeof(mine), "%s\\%s", g_ContentDir, norm);
+        if (GetFileAttributesA(mine) != INVALID_FILE_ATTRIBUTES) {
+            snprintf(out, cap, "%s", mine);
+            return true;
+        }
+    }
+    char root[MAX_PATH] = {0};
+    SpriteGameRoot(root, sizeof(root));
+    if (!root[0]) return false;
+    static const char* kDirs[4] = {"portal2_dlc3\\", "portal2\\", "portal2_dlc1\\", "portal2_dlc2\\"};
     for (int i = 0; i < 4; ++i) {
         char full[MAX_PATH];
         snprintf(full, sizeof(full), "%s%s%s", root, kDirs[i], norm);
@@ -682,61 +770,8 @@ bool SpriteVmtBaseTexture(const char* vmtPath, char* out, size_t cap) {
 
 // 自己把 vtf 解成 RGBA 再上传(第七十四轮). 这是圆形按钮图标验证过的路径:
 // ISurface::CreateNewTextureID(false) + DrawSetTextureRGBA, 不经过材料系统.
-bool SpriteLoadFromDisk() {
-    if (!g_Surface || !CreateNewTextureID || !DrawSetTextureRGBA || !DrawGetTextureSize) return false;
-    // 第百五十六轮: 换了纹理, 上一张的不透明包围盒立刻作废(算不出来就按整张算).
-    g_SpriteAlphaX0 = 0; g_SpriteAlphaY0 = 0; g_SpriteAlphaX1 = 0; g_SpriteAlphaY1 = 0;
-    char eng[P2DS_SPRITE_MAT_MAX];
-    SpriteMakeEngineName(g_SpriteMat, eng, sizeof(eng));      // "bag.vmt"
-    char relVmt[P2DS_SPRITE_MAT_MAX * 2];
-    if (_strnicmp(eng, "materials", 9) == 0) {
-        snprintf(relVmt, sizeof(relVmt), "%s", eng);
-    } else {
-        snprintf(relVmt, sizeof(relVmt), "materials/%s", eng);
-    }
-    size_t rl = strlen(relVmt);
-    if (rl < 4 || _stricmp(relVmt + rl - 4, ".vmt") != 0) {
-        snprintf(relVmt + rl, sizeof(relVmt) - rl, ".vmt");
-    }
-    char vmtPath[MAX_PATH] = {0};
-    if (!SpriteFindFile(relVmt, vmtPath, sizeof(vmtPath))) {
-        ConsoleMsg("P2DS: sprite: decode: cannot find \"%s\" on disk (looked in portal2 + portal2_dlc1..3 under the game dir)\n", relVmt);
-        return false;
-    }
-    char base[P2DS_SPRITE_MAT_MAX];
-    char relVtf[P2DS_SPRITE_MAT_MAX * 2];
-    if (SpriteVmtBaseTexture(vmtPath, base, sizeof(base))) {
-        if (_strnicmp(base, "materials", 9) == 0) snprintf(relVtf, sizeof(relVtf), "%s", base);
-        else snprintf(relVtf, sizeof(relVtf), "materials/%s", base);
-    } else {
-        snprintf(relVtf, sizeof(relVtf), "%s", relVmt);
-        ConsoleMsg("P2DS: sprite: decode: no $basetexture in \"%s\", assuming same-name vtf\n", vmtPath);
-    }
-    size_t vl = strlen(relVtf);
-    if (vl > 4 && _stricmp(relVtf + vl - 4, ".vmt") == 0) {
-        relVtf[vl - 4] = 0;
-        vl -= 4;
-    }
-    snprintf(relVtf + vl, sizeof(relVtf) - vl, ".vtf");
-    char vtfPath[MAX_PATH] = {0};
-    if (!SpriteFindFile(relVtf, vtfPath, sizeof(vtfPath))) {
-        ConsoleMsg("P2DS: sprite: decode: vmt found at \"%s\" but \"%s\" is missing\n", vmtPath, relVtf);
-        return false;
-    }
-    {
-        int iw = 0, ih = 0, ifmt = 0, imips = 0, imj = 0, imn = 0, imip0 = 0;
-        char ierr[160] = {0};
-        if (p2dsvtf::ReadInfo(vtfPath, &iw, &ih, &ifmt, &imips, &imj, &imn, &imip0,
-                              ierr, sizeof(ierr))) {
-        }
-    }
-    unsigned char* rgba = nullptr;
-    int w = 0, h = 0;
-    char derr[160] = {0};
-    if (!p2dsvtf::LoadMip0Rgba(vtfPath, &rgba, &w, &h, derr, sizeof(derr))) {
-        ConsoleMsg("P2DS: sprite: decode: FAILED: %s (%s)\n", derr, vtfPath);
-        return false;
-    }
+// 第两百一十一轮: 解码之后的那一段(翻转 / 不透明包围盒 / 上传)抽成函数, 磁盘版与内嵌版共用.
+static bool SpriteFinishRgba(unsigned char* rgba, int w, int h) {
     if (g_SpriteFlip && h > 1) {
         const size_t row = (size_t)w * 4;
         unsigned char* tmp = (unsigned char*)malloc(row);
@@ -811,6 +846,114 @@ bool SpriteLoadFromDisk() {
     return false;
 }
 
+// 第两百一十一轮(玩家 m07057 / m07183): 磁盘上没有这张图时, 用编进 DLL 的那一份.
+// 发行物只有一个 p2ds.dll, 别人装插件不会顺手把 vtf 拷到 portal2_dlc3\materials,
+// 所以 moyu 的 vtf 原样编进 src\P2dsSpriteData.hpp(gen_sprite.ps1 生成, 不依赖工程配置);
+// 磁盘优先的规矩不变(自定义贴图照旧生效).
+static bool SpriteLoadEmbedded(const char* engName) {
+    const char* name = engName;
+    const char* slash = strrchr(name, '/');
+    if (slash) name = slash + 1;
+    const char* back = strrchr(name, '\\');
+    if (back) name = back + 1;
+    char base[P2DS_SPRITE_MAT_MAX];
+    snprintf(base, sizeof(base), "%s", name);
+    char* dot = strrchr(base, '.');
+    if (dot) *dot = 0;
+    const P2dsSpriteBlob* blob = nullptr;
+    for (int i = 0; i < kP2dsSpriteBlobCount; ++i) {
+        if (_stricmp(base, kP2dsSpriteBlobs[i].name) == 0) { blob = &kP2dsSpriteBlobs[i]; break; }
+    }
+    if (!blob) return false;
+    unsigned char* vtf = static_cast<unsigned char*>(malloc(blob->total));
+    if (!vtf) {
+        ConsoleMsg("P2DS: sprite: embedded: out of memory (%lu B)\n", (unsigned long)blob->total);
+        return false;
+    }
+    size_t off = 0;
+    for (int i = 0; i < blob->chunkCount; ++i) {
+        memcpy(vtf + off, blob->chunks[i], blob->sizes[i]);
+        off += blob->sizes[i];
+    }
+    if (off != (size_t)blob->total) {
+        ConsoleMsg("P2DS: sprite: embedded: chunk table is broken (%lu B assembled, %lu B declared)\n",
+                   (unsigned long)off, (unsigned long)blob->total);
+        free(vtf);
+        return false;
+    }
+    unsigned char* rgba = nullptr;
+    int w = 0, h = 0;
+    char err[160] = {0};
+    const bool decoded = p2dsvtf::LoadMip0RgbaFromMemory(vtf, off, &rgba, &w, &h, err, sizeof(err));
+    free(vtf);
+    if (!decoded) {
+        ConsoleMsg("P2DS: sprite: embedded: decode FAILED: %s (\"%s\", %lu B)\n",
+                   err, base, (unsigned long)blob->total);
+        return false;
+    }
+    ConsoleMsg("P2DS: sprite: using embedded \"%s\" (%dx%d, %lu B; disk copy not found)\n",
+               base, w, h, (unsigned long)blob->total);
+    return SpriteFinishRgba(rgba, w, h);
+}
+
+bool SpriteLoadFromDisk() {
+    if (!g_Surface || !CreateNewTextureID || !DrawSetTextureRGBA || !DrawGetTextureSize) return false;
+    // 第百五十六轮: 换了纹理, 上一张的不透明包围盒立刻作废(算不出来就按整张算).
+    g_SpriteAlphaX0 = 0; g_SpriteAlphaY0 = 0; g_SpriteAlphaX1 = 0; g_SpriteAlphaY1 = 0;
+    char eng[P2DS_SPRITE_MAT_MAX];
+    SpriteMakeEngineName(g_SpriteMat, eng, sizeof(eng));      // "moyu.vmt"
+    char relVmt[P2DS_SPRITE_MAT_MAX * 2];
+    if (_strnicmp(eng, "materials", 9) == 0) {
+        snprintf(relVmt, sizeof(relVmt), "%s", eng);
+    } else {
+        snprintf(relVmt, sizeof(relVmt), "materials/%s", eng);
+    }
+    size_t rl = strlen(relVmt);
+    if (rl < 4 || _stricmp(relVmt + rl - 4, ".vmt") != 0) {
+        snprintf(relVmt + rl, sizeof(relVmt) - rl, ".vmt");
+    }
+    char vmtPath[MAX_PATH] = {0};
+    if (!SpriteFindFile(relVmt, vmtPath, sizeof(vmtPath))) {
+        ConsoleMsg("P2DS: sprite: decode: cannot find \"%s\" on disk (looked in p2ds_content\\materials first, then portal2 + portal2_dlc1..3)\n", relVmt);
+        return SpriteLoadEmbedded(eng);
+    }
+    char base[P2DS_SPRITE_MAT_MAX];
+    char relVtf[P2DS_SPRITE_MAT_MAX * 2];
+    if (SpriteVmtBaseTexture(vmtPath, base, sizeof(base))) {
+        if (_strnicmp(base, "materials", 9) == 0) snprintf(relVtf, sizeof(relVtf), "%s", base);
+        else snprintf(relVtf, sizeof(relVtf), "materials/%s", base);
+    } else {
+        snprintf(relVtf, sizeof(relVtf), "%s", relVmt);
+        ConsoleMsg("P2DS: sprite: decode: no $basetexture in \"%s\", assuming same-name vtf\n", vmtPath);
+    }
+    size_t vl = strlen(relVtf);
+    if (vl > 4 && _stricmp(relVtf + vl - 4, ".vmt") == 0) {
+        relVtf[vl - 4] = 0;
+        vl -= 4;
+    }
+    snprintf(relVtf + vl, sizeof(relVtf) - vl, ".vtf");
+    char vtfPath[MAX_PATH] = {0};
+    if (!SpriteFindFile(relVtf, vtfPath, sizeof(vtfPath))) {
+        ConsoleMsg("P2DS: sprite: decode: vmt found at \"%s\" but \"%s\" is missing\n", vmtPath, relVtf);
+        return SpriteLoadEmbedded(eng);
+    }
+    {
+        int iw = 0, ih = 0, ifmt = 0, imips = 0, imj = 0, imn = 0, imip0 = 0;
+        char ierr[160] = {0};
+        if (p2dsvtf::ReadInfo(vtfPath, &iw, &ih, &ifmt, &imips, &imj, &imn, &imip0,
+                              ierr, sizeof(ierr))) {
+        }
+    }
+    unsigned char* rgba = nullptr;
+    int w = 0, h = 0;
+    char derr[160] = {0};
+    if (!p2dsvtf::LoadMip0Rgba(vtfPath, &rgba, &w, &h, derr, sizeof(derr))) {
+        ConsoleMsg("P2DS: sprite: decode: FAILED: %s (%s)\n", derr, vtfPath);
+        return SpriteLoadEmbedded(eng);
+    }
+    return SpriteFinishRgba(rgba, w, h);
+}
+
 // 装载纹理(幂等): 成功一次以后直接复用; 失败只打日志, 不重试轰炸.
 // 顺序: 自解码(第七十四轮, 实测可用的上传路径) -> 引擎装载(第七十三轮, 白方块对照组).
 bool SpriteEnsureTexture() {
@@ -870,7 +1013,7 @@ bool SpriteEnsureTexture() {
     }
     g_SpriteLoadFailed = true;
     ConsoleMsg("P2DS: sprite: WARNING: could not load \"%s\" by any route.\n", g_SpriteMat);
-    ConsoleMsg("P2DS: sprite: WARNING: put bag.vmt + bag.vtf under <game>\\portal2_dlc3\\materials\\ then run p2ds_sprite reload\n");
+    ConsoleMsg("P2DS: sprite: WARNING: the built-in texture is moyu (inside p2ds.dll); for anything else put <name>.vmt + <name>.vtf under <game>\\p2ds_content\\materials\\ then run p2ds_sprite reload\n");
     return false;
 }
 
@@ -1379,9 +1522,11 @@ int SpriteVkFromBindName(const char* k) {
     return 0;
 }
 
-// 在 <游戏目录>\portal2\cfg\config.cfg 里找 bind "<键>" "<bindCmd>"; 命中就返回 VK 码并把键名抄进 nameOut.
+// 在 <游戏目录>\<mod>\cfg\config.cfg 里找 bind "<键>" "<bindCmd>"; 命中就返回 VK 码并把键名抄进 nameOut.
 // 游戏目录 = 本插件 dll 所在目录(portal2.exe 就在那儿, 见 p2ds.vcxproj 的 PostBuildEvent).
 // 第百零五轮: 原先只认 "+zoom", 现在蹲键也要用同一套解析, 于是把命令名做成参数.
+// 第百七十三轮(玩家 m04167「可以」): 原来写死 portal2\cfg\config.cfg. 玩家自建的 portal2_dlc3 里也可能有,
+// 引擎基础目录 update\ 也有同名文件(本机实测: portal2\cfg 与 update\cfg 各一份), 所以按"用户优先"多根找.
 int SpriteParseBindKeyFromConfig(const char* bindCmd, char* nameOut, size_t nameCap) {
     HMODULE self = nullptr;
     if (!GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
@@ -1394,7 +1539,15 @@ int SpriteParseBindKeyFromConfig(const char* bindCmd, char* nameOut, size_t name
     if (!slash) return 0;
     *slash = '\0';
     char path[MAX_PATH + 64];
-    _snprintf_s(path, sizeof(path), _TRUNCATE, "%s\\portal2\\cfg\\config.cfg", mod);
+    path[0] = 0;
+    // 用户自己写的配置在 portal2\ 里最优先; 然后是玩家自建的 dlc 目录; 最后是引擎基础目录 update\.
+    static const char* kCfgRoots[5] = { "portal2\\", "portal2_dlc3\\", "portal2_dlc1\\", "portal2_dlc2\\", "update\\" };
+    for (int i = 0; i < 5 && !path[0]; ++i) {
+        char full[MAX_PATH + 64];
+        _snprintf_s(full, sizeof(full), _TRUNCATE, "%s\\%scfg\\config.cfg", mod, kCfgRoots[i]);
+        if (GetFileAttributesA(full) != INVALID_FILE_ATTRIBUTES) snprintf(path, sizeof(path), "%s", full);
+    }
+    if (!path[0]) _snprintf_s(path, sizeof(path), _TRUNCATE, "%s\\portal2\\cfg\\config.cfg", mod);
     HANDLE h = CreateFileA(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
                            nullptr, OPEN_EXISTING, 0, nullptr);
     if (h == INVALID_HANDLE_VALUE) {
@@ -3313,6 +3466,31 @@ int    g_SpriteDrawHz      = 0;
 DWORD  g_SpriteDrawHzTick  = 0;
 unsigned int g_SpriteDrawTotal = 0;
 
+// 第百六十六轮: 这一帧该用多少 alpha. base = g_SpriteOpacity%, 再按距离做"越近越淡".
+// 距离用调用方给的(已经过 nearmin 推过的)眼睛->中心距离, 所以贴脸时稳定停在 FadeFloor 那一档.
+unsigned char SpriteAlphaForDraw(float dist) {
+    int base = g_SpriteOpacity;
+    if (base < 0)   base = 0;
+    if (base > 100) base = 100;
+    float a = (float)base * 2.55f;
+    if (g_SpriteFadeStart > 1.0f && g_SpriteFadeStart > g_SpriteFadeEnd + 1.0f) {
+        int floorPct = g_SpriteFadeFloor;
+        if (floorPct < 0)   floorPct = 0;
+        if (floorPct > 100) floorPct = 100;
+        float k = 1.0f;
+        if (dist <= g_SpriteFadeEnd) {
+            k = (float)floorPct / 100.0f;
+        } else if (dist < g_SpriteFadeStart) {
+            const float t = (g_SpriteFadeStart - dist) / (g_SpriteFadeStart - g_SpriteFadeEnd);
+            k = 1.0f - (1.0f - (float)floorPct / 100.0f) * t;
+        }
+        a *= k;
+    }
+    if (a < 0.0f)   a = 0.0f;
+    if (a > 255.0f) a = 255.0f;
+    return (unsigned char)(a + 0.5f);
+}
+
 void DrawWorldSpritesInner() {
     // 第百一十九轮(玩家 m04484): 暂停时不再跳过绘制. 以前这里有一句 IsPauseActive() 就直接 return,
     // 因为它会盖在暂停菜单上; 第百一十七轮把精灵挪到引擎 UI 之前画(layer 1)之后, 暂停界面自己就压住它了,
@@ -3331,7 +3509,10 @@ void DrawWorldSpritesInner() {
     // 那一瞬间, 正对视线冒出一只 96 单位高的立牌. 现在"位置没摆过"就干脆不画, 等玩家自己
     // 发 p2ds_sprite 1(那条命令会按需要 SpritePlaceInFront, 见 4650 一带).
     if (!g_SpritePosSet) return;
-    if (!SpriteEnsureTexture()) return;
+    // 第百七十轮(玩家 m04020): 已经备好纹理时**不要再调** SpriteEnsureTexture ——
+    // 它在引擎绘制拍里(g_InEnginePaintCall)一律返回 false(那道闸门是为了禁止"在引擎绘制中新建纹理"),
+    // 而这条路也可能落在引擎的绘制拍里, 于是会被自己的闸门挡死 = 精灵一笔不画.
+    if (!g_SpriteTexReady && !SpriteEnsureTexture()) return;
     // 第八十二轮: 每帧两次 datamap 递归改成一次采样 + 30 Hz 缓存(见 SpriteSampleCamera)
     float cam[3]    = { 0.0f, 0.0f, 0.0f };
     float camAng[2] = { 0.0f, 0.0f };
@@ -3372,12 +3553,40 @@ void DrawWorldSpritesInner() {
     const float uy = rz * fx - rx * fz;
     const float uz = rx * fy - ry * fx;
 
+    // ---- 第百六十五轮: 近距离限制(只在绘制里生效, 不改 g_SpritePos) ----
+    // 玩家 m03660 原话: 「贴精灵特别近的时候 视角稍微动一下 精灵会扭曲」. 根因是立牌由多条带拼成,
+    // 每条带各画一张梯形/包围盒: 贴到身上时一条带的左右两边长度差会放大到几十像素, 相邻带的包围盒
+    // 互相压叠, 看上去就像被捏歪. 不让它靠得比"包围球 + 余量"更近, 这个放大就消失了.
+    float spos[3] = { g_SpritePos[0], g_SpritePos[1], g_SpritePos[2] };
+    if (g_SpriteNearMin > 0.0f && g_SpriteHeight > 0.0f) {
+        const float texAspect = (g_SpriteTexH > 0) ? ((float)g_SpriteTexW / (float)g_SpriteTexH) : 0.5f;
+        const float halfDiag  = 0.5f * sqrtf(g_SpriteHeight * g_SpriteHeight * (1.0f + texAspect * texAspect));
+        const float want      = g_SpriteNearMin + halfDiag;
+        const float ddx = g_SpritePos[0] - cam[0];
+        const float ddy = g_SpritePos[1] - cam[1];
+        const float ddz = g_SpritePos[2] - (cam[2] + g_SpriteEyeLive);
+        const float d   = sqrtf(ddx * ddx + ddy * ddy + ddz * ddz);
+        if (d < want) {
+            const float k = (d > 0.001f) ? (want / d) : 0.0f;
+            if (k > 0.0f) {
+                spos[0] = cam[0] + ddx * k;
+                spos[1] = cam[1] + ddy * k;
+                spos[2] = cam[2] + g_SpriteEyeLive + ddz * k;
+            } else {
+                spos[0] = cam[0] + fx * want;
+                spos[1] = cam[1] + fy * want;
+                spos[2] = cam[2] + g_SpriteEyeLive + fz * want;
+            }
+            ++g_SpriteNearClamps;
+        }
+    }
     // 相机在**眼睛**上, 不在脚下: GetLocalPos 给的是实体原点(脚底), 真实视角比它高约
     // 64 单位(Source VIEW_OFFSET_Z). 拿脚底当相机 -> 整幅画面里这条精灵的垂直位置整体
     // 偏移(玩家说的"位置透视关系不对"有一半来自这里).
-    const float dx = g_SpritePos[0] - cam[0];
-    const float dy = g_SpritePos[1] - cam[1];
-    const float dz = g_SpritePos[2] - (cam[2] + g_SpriteEyeLive);
+    const float dx = spos[0] - cam[0];
+    const float dy = spos[1] - cam[1];
+    const float dz = spos[2] - (cam[2] + g_SpriteEyeLive);
+    const unsigned char spriteA = SpriteAlphaForDraw(sqrtf(dx * dx + dy * dy + dz * dz));
     const float vx = dx * rx + dy * ry + dz * rz;
     const float vy = dx * fx + dy * fy + dz * fz;
     const float vz = dx * ux + dy * uy + dz * uz;
@@ -3409,8 +3618,8 @@ void DrawWorldSpritesInner() {
         const float worldW = g_SpriteHeight * ((float)g_SpriteTexW / (float)g_SpriteTexH);
         float eye3[3] = { cam[0], cam[1], cam[2] + g_SpriteEyeLive };
         // 水平面内的"宽"方向: 精灵指向相机的水平向量再转 90 度(所以永远正对玩家)
-        const float tcx = cam[0] - g_SpritePos[0];
-        const float tcy = cam[1] - g_SpritePos[1];
+        const float tcx = cam[0] - spos[0];
+        const float tcy = cam[1] - spos[1];
         const float hl  = sqrtf(tcx * tcx + tcy * tcy);
         float hrx = rx, hry = ry;
         if (hl > 1.0f) { hrx = -tcy / hl; hry = tcx / hl; }   // 指向屏幕右侧(原来指向左侧 -> 绕序反了)
@@ -3418,7 +3627,7 @@ void DrawWorldSpritesInner() {
         const int   segs   = (g_SpriteBandCount > 0) ? g_SpriteBandCount : 1;
         // 第百零七轮: segs == 1 时整张一块画完, 谁也不看 g_SpriteBandVis -> 别白打这 48 条射线.
         if (segs > 1) {
-            SpriteUpdateOcclusion(eye3, g_SpritePos, rightV, worldW, g_SpriteHeight);
+            SpriteUpdateOcclusion(eye3, spos, rightV, worldW, g_SpriteHeight);
         } else {
             g_SpriteAllCulled = false;       // 整张一块画, 没有"被剔除"这回事
         }
@@ -3430,30 +3639,32 @@ void DrawWorldSpritesInner() {
         float engY[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
         bool  engQuad = (g_SpriteEngProj > 0);
         if (engQuad) {
-            const float zTopAll = g_SpritePos[2] + g_SpriteHeight;
-            const float zBotAll = g_SpritePos[2];
+            const float zTopAll = spos[2] + g_SpriteHeight;
+            const float zBotAll = spos[2];
             for (int c = 0; c < 4 && engQuad; ++c) {
                 const float sgn = ((c == 1 || c == 2) ? 1.0f : -1.0f);
                 float wp[3];
-                wp[0] = g_SpritePos[0] + hrx * halfWW * sgn;
-                wp[1] = g_SpritePos[1] + hry * halfWW * sgn;
+                wp[0] = spos[0] + hrx * halfWW * sgn;
+                wp[1] = spos[1] + hry * halfWW * sgn;
                 wp[2] = (c < 2) ? zTopAll : zBotAll;
                 engQuad = SpriteEngScreenPos(wp, &engX[c], &engY[c]);
             }
         }
-        DrawSetColor(g_Surface, 255, 255, 255, 255);
+        DrawSetColor(g_Surface, 255, 255, 255, spriteA);
         for (int bi = 0; bi < segs && bi < P2DS_SPRITE_BANDS_MAX; ++bi) {
             int texId = g_SpriteTex;
             if (segs > 1) {
-                if (!g_SpriteBandVis[bi]) continue;
+                const int bandA = g_SpriteBandAlpha[bi];
+                if (bandA < 8) continue;            // 基本看不见: 省一次多边形提交
                 if (g_SpriteBandTex[bi] <= 0) continue;
                 texId = g_SpriteBandTex[bi];
+                DrawSetColor(g_Surface, 255, 255, 255, static_cast<unsigned char>((int)bandA * (int)spriteA / 255));
             }
             // 带 0 = 纹理最上面 = 世界 z 最高的那一段
             const float fT   = (float)bi;
             const float fN   = (float)segs;
-            const float zTop = g_SpritePos[2] + g_SpriteHeight * (fN - fT) / fN;
-            const float zBot = g_SpritePos[2] + g_SpriteHeight * (fN - fT - 1.0f) / fN;
+            const float zTop = spos[2] + g_SpriteHeight * (fN - fT) / fN;
+            const float zBot = spos[2] + g_SpriteHeight * (fN - fT - 1.0f) / fN;
             // 顶点顺序 TL, TR, BR, BL(DrawTexturedPolygon 内部按扇形三角化, 顺序必须绕一圈).
             // 带 0 = 纹理最上面 = 世界 z 最高的那一段, 所以前两个顶点在 zTop, 后两个在 zBot.
             float xsq[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
@@ -3475,8 +3686,8 @@ void DrawWorldSpritesInner() {
                 for (int c = 0; c < 4 && ok; ++c) {
                     const float sgn = ((c == 1 || c == 2) ? 1.0f : -1.0f);   // c=1,2 是右边两个角
                     float wp[3];
-                    wp[0] = g_SpritePos[0] + hrx * halfWW * sgn;
-                    wp[1] = g_SpritePos[1] + hry * halfWW * sgn;
+                    wp[0] = spos[0] + hrx * halfWW * sgn;
+                    wp[1] = spos[1] + hry * halfWW * sgn;
                     wp[2] = (c < 2) ? zTop : zBot;
                     ok = SpriteProjectWorld(wp, cam, fx, fy, fz, rx, ry, rz, ux, uy, uz, tanH, tanV, halfW, halfH, &xsq[c], &ysq[c]);
                 }
@@ -3505,6 +3716,7 @@ void DrawWorldSpritesInner() {
             const int sy1 = (int)ymax + 1;
             DrawTexturedRect(g_Surface, sx0, sy0, sx1, sy1);
         }
+        DrawSetColor(g_Surface, 255, 255, 255, 255);   // 别把最后一条带的透明度留给后面的绘制
         return;
     }
     // 第百一十三轮: 引擎投影优先 —— 脚下与头顶各问引擎一次, 高度取两点像素差.
@@ -3512,8 +3724,8 @@ void DrawWorldSpritesInner() {
     float scrX = 0.0f, scrY = 0.0f, hPx = 0.0f;
     bool  stanceEng = false;
     if (g_SpriteEngProj > 0) {
-        const float baseP[3] = { g_SpritePos[0], g_SpritePos[1], g_SpritePos[2] };
-        const float headP[3] = { g_SpritePos[0], g_SpritePos[1], g_SpritePos[2] + g_SpriteHeight };
+        const float baseP[3] = { spos[0], spos[1], spos[2] };
+        const float headP[3] = { spos[0], spos[1], spos[2] + g_SpriteHeight };
         float hx = 0.0f, hy = 0.0f;
         if (SpriteEngScreenPos(baseP, &scrX, &scrY) && SpriteEngScreenPos(headP, &hx, &hy)) {
             hPx       = (scrY > hy) ? (scrY - hy) : (hy - scrY);
@@ -3540,14 +3752,14 @@ void DrawWorldSpritesInner() {
     g_SpriteWorldX1 = x1;
     g_SpriteWorldY1 = y1;
     g_SpriteWorldRectTick = GetTickCount64();
-    DrawSetColor(g_Surface, 255, 255, 255, 255);
+    DrawSetColor(g_Surface, 255, 255, 255, spriteA);
     // 第七十八轮: 分带绘制 —— 每条带先问引擎"看得见吗", 再决定画不画.
     // 纹理没切成带(g_SpriteBandCount == 0)就整张一次性画完(第七十三~七十五轮的老行为).
     if (g_SpriteBandCount > 0) {
         float eye3[3]   = { cam[0], cam[1], cam[2] + g_SpriteEyeLive };
         float rightV[3] = { rx, ry, rz };
         const float worldW = g_SpriteHeight * ((float)g_SpriteTexW / (float)g_SpriteTexH);
-        SpriteUpdateOcclusion(eye3, g_SpritePos, rightV, worldW, g_SpriteHeight);
+        SpriteUpdateOcclusion(eye3, spos, rightV, worldW, g_SpriteHeight);
         for (int bi = 0; bi < g_SpriteBandCount && bi < P2DS_SPRITE_BANDS_MAX; ++bi) {
             if (!g_SpriteBandVis[bi]) continue;
             if (g_SpriteBandTex[bi] <= 0) continue;
@@ -3558,9 +3770,12 @@ void DrawWorldSpritesInner() {
             // 相邻带重叠 2px, 消掉发丝缝.
             const int yb0d = (yb0 > y0) ? (yb0 - 1) : yb0;
             const int yb1d = (yb1 < y1) ? (yb1 + 1) : yb1;
+            // 第百六十二轮: 这条带的不透明度由遮挡算出来 —— 边界那几条带半透明, 台阶变渐变.
+            DrawSetColor(g_Surface, 255, 255, 255, static_cast<unsigned char>((int)g_SpriteBandAlpha[bi] * (int)spriteA / 255));
             DrawSetTexture(g_Surface, g_SpriteBandTex[bi]);
             DrawTexturedRect(g_Surface, x0, yb0d, x1, yb1d);
         }
+        DrawSetColor(g_Surface, 255, 255, 255, 255);
         return;
     }
     DrawSetTexture(g_Surface, g_SpriteTex);
@@ -3737,6 +3952,8 @@ void DrawSpriteUiLayer() {
     const int y1 = g_SpriteUiY + h;
     int y0 = y1 - (int)((float)h * sc + 0.5f);
     if (y0 > y1 - 1) y0 = y1 - 1;
+    // 玩家 m03840: 屏幕 UI 模式**不吃**不透明度 —— 半透明时相邻带的接缝会显出一条条分割线(逐带贴图, 内部缝各外扩 1px),
+    // 所以这一档固定不透明, 只有世界里的立牌才有 80% 与渐变.
     DrawSetColor(g_Surface, 255, 255, 255, 255);
     // 分带模式下 g_SpriteTex 是 -1(每带一个 id), 所以照世界路径那样逐带贴, 内部缝各外扩 1px.
     if (g_SpriteBandCount > 0) {
@@ -4059,7 +4276,7 @@ void DrawSpriteSayBubble() {
         if (ax1 <= ax0 || ay1 <= ay0) return;
     }
 
-    const int lineTall = (GetFontTall && g_Font) ? GetFontTall(g_Surface, g_Font) : S(16.0f);
+    const int lineTall = (GetFontTall && UiFont()) ? GetFontTall(g_Surface, UiFont()) : S(16.0f);
     if (lineTall <= 0) return;
     const int pad = S(10.0f);
     const int gap = S(4.0f);
@@ -4276,43 +4493,613 @@ bool SpriteResolveTexName(const char* name, char* out, size_t cap, bool* asPath)
     return false;
 }
 
-// 列出 materials\p2ds\*.vmt 与 materials\*.vmt(只看 portal2_dlc3, 那是玩家放文件的地方).
+// 列出插件目录与 portal2_dlc3 下的 materials\p2ds\*.vmt 与 materials\*.vmt.
+// 第百七十六轮(玩家 m04260): 插件自己的 p2ds_content\materials\ 排第一(和 SpriteFindFile 的查找顺序一致), dlc3 第二.
 void SpriteListTexNames() {
     char root[MAX_PATH] = {0};
     SpriteGameRoot(root, sizeof(root));
     ConsoleMsg("P2DS: sprite: textures on disk (short name -> file):\n");
     int shown = 0;
+    char bases[2][MAX_PATH];
+    int nb = 0;
+    if (g_ContentDir[0]) snprintf(bases[nb++], MAX_PATH, "%s\\materials\\", g_ContentDir);
+    if (root[0]) snprintf(bases[nb++], MAX_PATH, "%sportal2_dlc3\\materials\\", root);
     const char* sub[2] = {"p2ds\\", ""};
-    for (int d = 0; d < 2; ++d) {
-        char pat[MAX_PATH];
-        snprintf(pat, sizeof(pat), "%sportal2_dlc3\\materials\\%s*.vmt", root, sub[d]);
-        WIN32_FIND_DATAA fd;
-        HANDLE h = FindFirstFileA(pat, &fd);
-        if (h == INVALID_HANDLE_VALUE) continue;
-        do {
-            if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
-            char nm[128];
-            snprintf(nm, sizeof(nm), "%s", fd.cFileName);
-            char* dot = strrchr(nm, '.');
-            if (dot) *dot = 0;
-            ConsoleMsg("P2DS: sprite:   %-20s portal2_dlc3\\materials\\%s%s\n", nm, sub[d], fd.cFileName);
-            if (++shown >= 40) {
-                ConsoleMsg("P2DS: sprite:   ... (stopped at 40)\n");
-                FindClose(h);
-                return;
-            }
-        } while (FindNextFileA(h, &fd));
-        FindClose(h);
+    for (int b = 0; b < nb; ++b) {
+        for (int d = 0; d < 2; ++d) {
+            char pat[MAX_PATH];
+            snprintf(pat, sizeof(pat), "%s%s*.vmt", bases[b], sub[d]);
+            WIN32_FIND_DATAA fd;
+            HANDLE h = FindFirstFileA(pat, &fd);
+            if (h == INVALID_HANDLE_VALUE) continue;
+            do {
+                if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
+                char nm[128];
+                snprintf(nm, sizeof(nm), "%s", fd.cFileName);
+                char* dot = strrchr(nm, '.');
+                if (dot) *dot = 0;
+                ConsoleMsg("P2DS: sprite:   %-20s %s%s%s\n", nm, bases[b], sub[d], fd.cFileName);
+                if (++shown >= 40) {
+                    ConsoleMsg("P2DS: sprite:   ... (stopped at 40)\n");
+                    FindClose(h);
+                    return;
+                }
+            } while (FindNextFileA(h, &fd));
+            FindClose(h);
+        }
     }
     if (shown == 0) {
-        ConsoleMsg("P2DS: sprite:   (none yet) - put <name>.vmt + <name>.vtf under portal2_dlc3\\materials\\p2ds\\\n");
+        ConsoleMsg("P2DS: sprite:   (none yet) - put <name>.vmt + <name>.vtf under p2ds_content\\materials\\p2ds\\ (checked first) or portal2_dlc3\\materials\\p2ds\\\n");
     }
 }
 
 // 第九十七轮(玩家 m01079 "把所有相关的指令分开"): 命令体只留一份, 由这个函数统一分派.
 // p2ds_sprite <sub> <a> <b> <c>  与  p2ds_sprite_<sub> <a> <b> <c>  都进这里 —— 两种写法行为完全一致.
 // nv = 子命令后面的参数个数, A0/A1/A2 = 前三个参数(越界是 nullptr, 和 CCommand::Arg 的语义一样).
+// 第百六十二轮(玩家 m02613 "精灵的遮挡能不能改成引擎内部渲染"): 这一步之前的只读探针.
+// 目标 = 在动手 hook 世界渲染之前, 先确认这个 build 到底给了什么:
+//   ① materialsystem.dll 里有哪些接口版本串(不同 build 号不同, 不能写死);
+//   ② 用现成的 GetInterface 能不能真的拿到 IMaterialSystem;
+//   ③ engine / client 里有没有渲染视图的接口串(下一步要挂"3D 之后、半透明之前"那一拍).
+// **只读**: 不调用任何虚函数、不 hook、不建纹理 —— 打错了最多是数字不对, 不会崩.
+void SpriteProbe3D() {
+    ConsoleMsg("P2DS: sprite: probe3d = read only (nothing installed, no engine methods called)\n");
+    static const char* kModules[3]  = { "materialsystem.dll", "engine.dll", "client.dll" };
+    static const char* kPrefixes[2] = { "VMaterialSystem", "VRenderView" };
+    for (int m = 0; m < 3; ++m) {
+        HMODULE mod = GetModuleHandleA(kModules[m]);
+        if (!mod) { ConsoleMsg("  %s: NOT loaded\n", kModules[m]); continue; }
+        const unsigned char* base = reinterpret_cast<const unsigned char*>(mod);
+        const IMAGE_DOS_HEADER* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(base);
+        if (dos->e_magic != IMAGE_DOS_SIGNATURE) { ConsoleMsg("  %s: bad DOS header\n", kModules[m]); continue; }
+        const IMAGE_NT_HEADERS* nt = reinterpret_cast<const IMAGE_NT_HEADERS*>(base + dos->e_lfanew);
+        if (nt->Signature != IMAGE_NT_SIGNATURE) { ConsoleMsg("  %s: bad NT header\n", kModules[m]); continue; }
+        const unsigned long imgSize = nt->OptionalHeader.SizeOfImage;
+        ConsoleMsg("  %s: base=%p size=%lu\n", kModules[m], reinterpret_cast<const void*>(base), imgSize);
+        int found = 0;
+        unsigned long off = 0;
+        while (off + 32 < imgSize && found < 12) {
+            const unsigned char* at = base + off;
+            MEMORY_BASIC_INFORMATION mbi;
+            if (!VirtualQuery(at, &mbi, sizeof(mbi))) break;
+            const unsigned long regionLeft =
+                static_cast<unsigned long>(reinterpret_cast<const unsigned char*>(mbi.BaseAddress) + mbi.RegionSize - at);
+            const unsigned long span = (regionLeft < imgSize - off) ? regionLeft : (imgSize - off);
+            const DWORD prot = mbi.Protect;
+            const bool readable = (mbi.State == MEM_COMMIT) &&
+                (prot & (PAGE_READONLY | PAGE_READWRITE | PAGE_WRITECOPY |
+                         PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY)) != 0;
+            if (readable && !(prot & PAGE_GUARD)) {
+                for (unsigned long i = 0; i + 20 < span; ++i) {
+                    const char* pfx = nullptr;
+                    for (int k = 0; k < 2; ++k) {
+                        const size_t n = strlen(kPrefixes[k]);
+                        if (i + n < span && memcmp(at + i, kPrefixes[k], n) == 0) { pfx = kPrefixes[k]; break; }
+                    }
+                    if (!pfx) continue;
+                    char name[64];
+                    size_t n = 0;
+                    while (n < sizeof(name) - 1 && i + n < span) {
+                        const unsigned char c = at[i + n];
+                        if (c < 0x20 || c > 0x7E) break;
+                        name[n++] = static_cast<char>(c);
+                    }
+                    name[n] = 0;
+                    if (n < 8) continue;
+                    void* iface = GetInterface(kModules[m], name);
+                    ConsoleMsg("    %s -> %p\n", name, iface);
+                    ++found;
+                    i += n;                       // 同一个串不要重复报
+                    if (found >= 12) break;
+                }
+            }
+            if (span == 0) break;
+            off += span;
+        }
+        if (found == 0) ConsoleMsg("    (no interface string with the prefixes above)\n");
+    }
+    ConsoleMsg("P2DS: sprite: probe3d done - paste every line above back\n");
+}
+
+// ---- 第百六十二轮第四批: 找 IRenderView 的 SceneEnd 槽(第 5 批才在那里画) --------------
+// 为什么非要挂在这里: 引擎在 viewrender 的 3D 段结束时深度缓冲还是满的, 到 2D/HUD 段
+// (以及我们在 VGUI 的 PaintTraverse 里) 已经被 ClearBuffers(…depth…) 清掉了 ——
+// 在我们现在这个绘制点上, 无论用什么接口都做不出"和世界比深度".
+// 这一步只做两件事: ① 把 VEngineRenderView0xx 的虚表前 32 项打出来;
+// ② 往指定槽位装一个"只计数、不画东西"的 stub, 用调用次数认出 SceneBegin/SceneEnd.
+// stub 故意不调原函数: 零参成员函数(call 约定 thiscall)没法通用地转发栈参数,
+// 硬转会把栈错开 4 字节. 认槽位这一轮宁可让画面出点问题, 也不冒栈错位的险.
+void*      g_SpriteRvIface     = nullptr;
+const char* g_SpriteRvVersion  = "";
+int        g_SpriteRvSlot      = -1;
+long       g_SpriteRvCalls     = 0;
+ULONGLONG  g_SpriteRvFirstCall = 0;
+ULONGLONG  g_SpriteRvLastCall  = 0;
+uintptr_t  g_SpriteRvOrigFn    = 0;
+uintptr_t* g_SpriteRvOrigTable = nullptr;
+int        g_SpriteRvTableSize = 0;
+// 自动扫槽(玩家 m02853 实测 14 号槽在关卡里 calls=0, 猜不出来了): 每 400 ms 换一个槽,
+// 谁的计数涨了就说明那是每帧被调的那个. 换槽时会先还原, 所以画面只是间歇性不对.
+bool       g_RvAuto      = false;
+int        g_RvAutoFrom  = 8;
+int        g_RvAutoTo    = 24;
+int        g_RvAutoSlot  = -1;
+ULONGLONG  g_RvAutoStepAt = 0;
+
+void __fastcall SpriteRvSlotStub(void* self, void* unusedEdx) {
+    (void)self; (void)unusedEdx;
+    if (g_SpriteRvCalls == 0) g_SpriteRvFirstCall = GetTickCount64();
+    g_SpriteRvLastCall = GetTickCount64();
+    ++g_SpriteRvCalls;
+}
+
+const char* SpritePtrModuleName(uintptr_t fn) {
+    MEMORY_BASIC_INFORMATION mbi;
+    if (VirtualQuery(reinterpret_cast<const void*>(fn), &mbi, sizeof(mbi)) != sizeof(mbi)) return "unmapped";
+    static const char* const kMods[4] = { "engine.dll", "materialsystem.dll", "client.dll", nullptr };
+    for (int i = 0; kMods[i]; ++i) {
+        HMODULE h = GetModuleHandleA(kMods[i]);
+        if (h && reinterpret_cast<const unsigned char*>(mbi.AllocationBase) ==
+                 reinterpret_cast<const unsigned char*>(h)) return kMods[i];
+    }
+    return "other";
+}
+
+void* SpriteGetRenderView() {
+    if (g_SpriteRvIface) return g_SpriteRvIface;
+    static const char* const kVers[4] = { "VEngineRenderView014", "VEngineRenderView013",
+                                          "VEngineRenderView012", "VEngineRenderView011" };
+    static const char* const kMods[2] = { "engine.dll", "client.dll" };
+    for (int m = 0; m < 2; ++m) {
+        for (int i = 0; i < 4; ++i) {
+            void* ptr = GetInterface(kMods[m], kVers[i]);
+            if (!ptr) continue;
+            g_SpriteRvIface   = ptr;
+            g_SpriteRvVersion = kVers[i];
+            ConsoleMsg("P2DS: sprite: rvprobe: %s -> %p (from %s)\n", kVers[i], ptr, kMods[m]);
+            return ptr;
+        }
+    }
+    ConsoleMsg("P2DS: sprite: rvprobe: no VEngineRenderView0xx handle (tried 014/013/012/011 "
+               "in engine.dll and client.dll)\n");
+    return nullptr;
+}
+
+// 第两百一十八轮(玩家 m08439 退出崩溃): 探针往引擎对象里装的槽位是"手工临时补丁" ——
+// 卸载前必须还原, 否则引擎每帧调到的就是本 DLL 已经卸载掉的代码(表现为退出时莫名崩溃).
+void SpriteRestoreVmtProbe(const char* reason) {
+    g_RvAuto = false;
+    g_RvAutoSlot = -1;
+    if (g_SpriteRvSlot >= 0 && g_SpriteRvIface && g_SpriteRvOrigTable) {
+        *reinterpret_cast<uintptr_t**>(g_SpriteRvIface) = g_SpriteRvOrigTable;
+        ConsoleMsg("P2DS: sprite: rvprobe: slot %d restored (%s)\n", g_SpriteRvSlot,
+                   reason ? reason : "shutdown");
+    }
+    g_SpriteRvSlot = -1;
+    g_SpriteRvOrigFn = 0;
+    g_SpriteRvOrigTable = nullptr;
+    g_SpriteRvCalls = 0;
+    g_SpriteRvFirstCall = 0;
+    g_SpriteRvLastCall = 0;
+}
+
+void SpriteRvProbe(const char* arg) {
+    void* iface = SpriteGetRenderView();
+    if (!iface) return;
+    uintptr_t* vt = *reinterpret_cast<uintptr_t**>(iface);
+    if (!vt) { ConsoleMsg("P2DS: sprite: rvprobe: interface has a null vtable\n"); return; }
+    if (!arg || !arg[0]) {
+        ConsoleMsg("P2DS: sprite: rvprobe state: iface=%p vt=%p slot=%d calls=%ld, vtable walk = %d entries\n",
+                   iface, reinterpret_cast<void*>(vt), g_SpriteRvSlot, g_SpriteRvCalls, g_SpriteRvTableSize);
+        if (g_SpriteRvSlot >= 0) {
+            ConsoleMsg("P2DS: sprite:   first call %llu ms ago, last call %llu ms ago (0 = never since install)\n",
+                       static_cast<unsigned long long>((g_SpriteRvFirstCall ? GetTickCount64() - g_SpriteRvFirstCall : 0)),
+                       static_cast<unsigned long long>((g_SpriteRvLastCall ? GetTickCount64() - g_SpriteRvLastCall : 0)));
+        }
+        ConsoleMsg("P2DS: sprite: usage: p2ds_sprite rvprobe <list|<slot>|off>>\n");
+        return;
+    }
+    if (_stricmp(arg, "list") == 0) {
+        ConsoleMsg("P2DS: sprite: rvprobe vtable (%s, first 32 entries):\n", g_SpriteRvVersion);
+        for (int i = 0; i < 32; ++i) {
+            if (!IsReadablePtr(reinterpret_cast<const void*>(vt + i))) {
+                ConsoleMsg("P2DS: sprite:   [%2d] (unreadable page - table ends here)\n", i);
+                break;
+            }
+            const uintptr_t fn = vt[i];
+            if (!fn) { ConsoleMsg("P2DS: sprite:   [%2d] null\n", i); break; }
+            ConsoleMsg("P2DS: sprite:   [%2d] %p  %s%s\n", i, reinterpret_cast<void*>(fn), SpritePtrModuleName(fn),
+                       IsExecutablePtr(reinterpret_cast<const void*>(fn)) ? "" : "  (not executable)");
+        }
+        return;
+    }
+    if (_stricmp(arg, "off") == 0) {
+        if (g_SpriteRvSlot < 0 || !g_SpriteRvOrigTable) {
+            ConsoleMsg("P2DS: sprite: rvprobe: nothing installed\n");
+        }
+        SpriteRestoreVmtProbe("off");
+        return;
+    }
+    if (_stricmp(arg, "auto") == 0) {
+        g_RvAutoFrom = 8;
+        g_RvAutoTo   = 24;
+        if (g_RvAutoFrom < 0) g_RvAutoFrom = 0;
+        if (g_RvAutoTo > 63) g_RvAutoTo = 63;
+        if (g_RvAutoTo < g_RvAutoFrom) g_RvAutoTo = g_RvAutoFrom;
+        if (g_SpriteRvSlot >= 0) SpriteRvProbe("off");
+        g_RvAuto = true;
+        g_RvAutoSlot = -1;
+        g_RvAutoStepAt = 0;
+        ConsoleMsg("P2DS: sprite: rvprobe auto: sweeping slots %d..%d, 400 ms each; "
+                   "the one that gets called is the per-frame hook\n", g_RvAutoFrom, g_RvAutoTo);
+        ConsoleMsg("P2DS: sprite:   stay in a level while this runs; the picture may look wrong while "
+                   "a slot is patched, it is restored between slots.\n");
+        return;
+    }
+    const int slot = atoi(arg);
+    if (slot < 0 || slot > 63) {
+        ConsoleMsg("P2DS: sprite: rvprobe: slot must be 0..63 (got %d)\n", slot);
+        return;
+    }
+    if (g_SpriteRvSlot >= 0) SpriteRvProbe("off");
+    if (!P2dsVmtPatch(iface, slot, reinterpret_cast<uintptr_t>(&SpriteRvSlotStub),
+                      &g_SpriteRvOrigFn, &g_SpriteRvOrigTable, &g_SpriteRvTableSize, "sprite rvprobe")) {
+        ConsoleMsg("P2DS: sprite: rvprobe: could not patch slot %d (see the reason above)\n", slot);
+        return;
+    }
+    RegisterVmtTarget(iface);   // 第两百一十八轮: 也进 DllMain(DLL_PROCESS_DETACH) 的统一还原
+    g_SpriteRvSlot = slot;
+    g_SpriteRvCalls = 0;
+    g_SpriteRvFirstCall = 0;
+    g_SpriteRvLastCall = 0;
+    ConsoleMsg("P2DS: sprite: rvprobe: slot %d now counts calls and does nothing else.\n", slot);
+    ConsoleMsg("P2DS: sprite:   play a few seconds, then run p2ds_sprite rvprobe (no argument) and "
+               "p2ds_sprite rvprobe off\n");
+}
+
+
+// 每帧(客户端帧)推进一步, 由 P2dsUi_20_Public.inc 的 SpriteRvProbeTick 转出来.
+// ---- 第百六十二轮第七批: 从 IMaterialSystem 拿到 IMatRenderContext(仍是探测) ----
+// 槽位不猜死: 用"返回值长得像不像"自证 —— 真正的 IMatRenderContext 对象, 它的虚表在
+// materialsystem.dll 的镜像里; 猜错的槽位返回的通常是 0 或别的模块的东西.
+// 第百六十二轮第八批修正: 参考头文件里 IAppSystem 是 8 个虚函数(没有 IsSingleton),
+// IMaterialSystem 自己在 GetRenderContext 之前有 109 个 => 目标槽 = 8 + 109 = 117.
+// 盲扫调用会崩(玩家 m03348: 112 号槽直接把进程带走), 所以先用 `p2ds_sprite vtscan` 只读看字节.
+void*     g_WrMatSys  = nullptr;
+int       g_WrCtxIdx  = -1;
+void*     g_WrCtx     = nullptr;
+bool      g_WrAuto    = false;
+int       g_WrAutoFrom = 110;
+int       g_WrAutoTo   = 145;
+int       g_WrAutoNext = 0;
+ULONGLONG g_WrAutoStepAt = 0;
+
+const char* WrModuleOfPtr(const void* ptr, char* buf, size_t n);   // 第九批: 定义在 vtfields 那段
+
+bool WrPtrInModule(const void* ptr, const char* module) {
+    HMODULE h = GetModuleHandleA(module);
+    if (!h || !ptr) return false;
+    MEMORY_BASIC_INFORMATION mbi;
+    if (VirtualQuery(ptr, &mbi, sizeof(mbi)) != sizeof(mbi)) return false;
+    return reinterpret_cast<const unsigned char*>(mbi.AllocationBase) ==
+           reinterpret_cast<const unsigned char*>(h);
+}
+
+// 试一个槽位: 调它, 再看返回值像不像渲染上下文. 返回 true = 像.
+bool WrTryCtx(int index, bool quiet) {
+    void* ms = g_WrMatSys;
+    if (!ms) {
+        ms = GetInterface("materialsystem.dll", "VMaterialSystem080");
+        if (!ms) {
+            ConsoleMsg("P2DS: sprite: wrctx: no VMaterialSystem080 in materialsystem.dll\n");
+            return false;
+        }
+        g_WrMatSys = ms;
+        ConsoleMsg("P2DS: sprite: wrctx: VMaterialSystem080 -> %p\n", ms);
+    }
+    uintptr_t* vt = *reinterpret_cast<uintptr_t**>(ms);
+    if (!vt) { ConsoleMsg("P2DS: sprite: wrctx: material system has a null vtable\n"); return false; }
+    if (index < 0 || index > 400 || !IsReadablePtr(reinterpret_cast<const void*>(vt + index))) {
+        if (!quiet) ConsoleMsg("P2DS: sprite: wrctx: slot %d is out of the readable vtable\n", index);
+        return false;
+    }
+    const uintptr_t fnAddr = vt[index];
+    if (!IsExecutablePtr(reinterpret_cast<const void*>(fnAddr))) {
+        if (!quiet) ConsoleMsg("P2DS: sprite: wrctx: slot %d is not code (%p)\n", index, reinterpret_cast<void*>(fnAddr));
+        return false;
+    }
+    typedef void* (__thiscall *CtxFn)(void* self);
+    CtxFn fn = reinterpret_cast<CtxFn>(fnAddr);
+    void* ctx = nullptr;
+    bool ctxOk = false;
+    char modName[96] = {0};
+    __try {
+        ctx = fn(ms);
+        if (ctx && IsReadablePtr(ctx)) {
+            void* objVt = *reinterpret_cast<void**>(ctx);
+            if (objVt) ctxOk = (WrModuleOfPtr(objVt, modName, sizeof(modName))[0] != 0);
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        if (!quiet) ConsoleMsg("P2DS: sprite: wrctx: slot %d faulted - not a render-context getter\n", index);
+        return false;
+    }
+    if (!quiet) {
+        ConsoleMsg("P2DS: sprite: wrctx: slot %d -> %p (%s)\n", index, ctx,
+                   ctxOk ? "its vtable lives in a module - looks like IMatRenderContext; see in=..."
+                         : "not an object (no vtable anywhere)");
+        if (ctxOk) ConsoleMsg("P2DS: sprite: wrctx: slot %d object vtable module = %s\n", index, modName);
+    }
+    if (ctxOk) {
+        g_WrCtxIdx = index;
+        g_WrCtx    = ctx;
+    }
+    return ctxOk;
+}
+
+void WrCtxProbe(const char* arg) {
+    if (!arg || !arg[0]) {
+        ConsoleMsg("P2DS: sprite: wrctx state: matsys=%p ctxIdx=%d ctx=%p\n", g_WrMatSys, g_WrCtxIdx, g_WrCtx);
+        ConsoleMsg("P2DS: sprite: usage: p2ds_sprite wrctx <index|auto> | p2ds_sprite vtscan [from [to]]\n");
+        return;
+    }
+    if (_stricmp(arg, "auto") == 0) {
+        g_WrAuto = true;
+        g_WrAutoNext = g_WrAutoFrom;
+        g_WrAutoStepAt = 0;
+        ConsoleMsg("P2DS: sprite: wrctx auto: sweeping slots %d..%d, 120 ms each (a wrong slot may crash - "
+                   "that is the cost of finding it)\n", g_WrAutoFrom, g_WrAutoTo);
+        return;
+    }
+    WrTryCtx(atoi(arg), false);
+}
+
+// 第百六十二轮第八批(玩家 m03348 的实测: 扫到 112 号槽进程就没了): 不再盲扫调用,
+// 改成只读地把虚表附近每个槽的**代码开头几字节**打出来 —— getter 的机器码形如
+// `8B 41 xx C3`(mov eax,[ecx+d8]; ret) 或 `8B 81 xx xx xx xx C3`(disp32), 一眼能挑出来,
+// 而且读字节不会执行任何东西. 挑到候选之后再用 `p2ds_sprite wrctx <槽号>` 单个调用验证.
+// 参考头文件算出来的位置: IAppSystem 8 个 + IMaterialSystem 自己 109 个 => slot 117
+// (public\materialsystem\imaterialsystem.h:1164 `virtual IMatRenderContext *GetRenderContext() = 0;`).
+void WrVtScan(const char* arg) {
+    void* ms = g_WrMatSys ? g_WrMatSys : GetInterface("materialsystem.dll", "VMaterialSystem080");
+    if (!ms) {
+        ConsoleMsg("P2DS: sprite: vtscan: no VMaterialSystem080 in materialsystem.dll\n");
+        return;
+    }
+    g_WrMatSys = ms;
+    uintptr_t* vt = *reinterpret_cast<uintptr_t**>(ms);
+    if (!vt) {
+        ConsoleMsg("P2DS: sprite: vtscan: material system has a null vtable\n");
+        return;
+    }
+    HMODULE hMod = GetModuleHandleA("materialsystem.dll");
+    const uintptr_t rvaBase = reinterpret_cast<uintptr_t>(hMod);
+    int from = 105;
+    int to   = 130;
+    if (arg && arg[0]) {
+        int a = 0, b = 0;
+        if (sscanf(arg, "%d %d", &a, &b) == 2) { from = a; to = b; }
+        else if (sscanf(arg, "%d", &a) == 1) { from = a; to = a + 12; }
+    }
+    if (from < 0) from = 0;
+    if (to > 200) to = 200;
+    ConsoleMsg("P2DS: sprite: vtscan: matsys=%p vtable=%p, slots %d..%d (read-only, nothing is called)\n",
+               ms, reinterpret_cast<void*>(vt), from, to);
+    for (int i = from; i <= to; ++i) {
+        const uintptr_t fn = vt[i];
+        const unsigned char* code = reinterpret_cast<const unsigned char*>(fn);
+        if (!IsExecutablePtr(reinterpret_cast<const void*>(fn))) {
+            ConsoleMsg("P2DS: sprite: vtscan: slot %d -> %p (not code)\n", i, reinterpret_cast<void*>(fn));
+            continue;
+        }
+        unsigned char b[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+        __try {
+            for (int k = 0; k < 8; ++k) b[k] = code[k];
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+            ConsoleMsg("P2DS: sprite: vtscan: slot %d -> %p (code not readable)\n", i, reinterpret_cast<void*>(fn));
+            continue;
+        }
+        const char* kind = "";
+        if (b[0] == 0x8B && b[1] == 0x01 && b[2] == 0xC3) kind = "  <== getter (mov eax,[ecx]; ret)";
+        else if (b[0] == 0x8B && (b[1] & 0xC7) == 0x41 && b[2] == 0xC3) kind = "  <== getter (mov eax,[ecx+d8]; ret)";
+        else if (b[0] == 0x8B && b[1] == 0x81 && b[6] == 0xC3) kind = "  <== getter (mov eax,[ecx+d32]; ret)";
+        else if (b[0] == 0x8B && (b[1] & 0xC7) == 0x41 && b[2] == 0x8B) kind = "  (loads a member first)";
+        ConsoleMsg("P2DS: sprite: vtscan: slot %d rva=%p bytes=%02X%02X%02X%02X%02X%02X%02X%02X%s\n",
+                   i, reinterpret_cast<void*>(fn - rvaBase),
+                   b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7], kind);
+    }
+    ConsoleMsg("P2DS: sprite: vtscan: header math says GetRenderContext should be slot 117; "
+               "verify it with: p2ds_sprite wrctx 117\n");
+}
+// 第百六十二轮第九批(玩家 m03420: 117 号槽一调就 fault; 而 vtscan 显示接口对象的虚表在堆上
+// `vtable=21A4ECD4`, 不是 materialssystem.dll 的 .rdata —— 说明"返回值的虚表要在模块里"这条判据本身是错的).
+// 换一条完全只读的路: 虚表里"返回成员"的 getter 编译出来就是 `8B 41 xx C3`(mov eax,[ecx+d8]; ret)
+// 或 `8B 81 xx xx xx xx C3`(disp32) —— 那么成员就在 `接口对象 + off` 上, **直接读那个地址**就行,
+// 根本不需要调用函数. 这个命令把全虚表里这类槽挑出来, 并把"当前那个成员的值"一起打出来.
+const char* WrModuleOfPtr(const void* ptr, char* buf, size_t n) {
+    buf[0] = 0;
+    if (!ptr) return buf;
+    MEMORY_BASIC_INFORMATION mbi;
+    if (VirtualQuery(ptr, &mbi, sizeof(mbi)) != sizeof(mbi)) return buf;
+    char path[MAX_PATH];
+    if (!GetModuleFileNameA(reinterpret_cast<HMODULE>(mbi.AllocationBase), path, sizeof(path))) return buf;
+    const char* base = strrchr(path, '\\');
+    snprintf(buf, n, "%s", base ? base + 1 : path);
+    return buf;
+}
+
+void WrVtFields() {
+    void* ms = g_WrMatSys ? g_WrMatSys : GetInterface("materialsystem.dll", "VMaterialSystem080");
+    if (!ms) { ConsoleMsg("P2DS: sprite: vtfields: no VMaterialSystem080\n"); return; }
+    g_WrMatSys = ms;
+    uintptr_t* vt = *reinterpret_cast<uintptr_t**>(ms);
+    if (!vt) { ConsoleMsg("P2DS: sprite: vtfields: null vtable\n"); return; }
+    HMODULE hMod = GetModuleHandleA("materialsystem.dll");
+    const uintptr_t rvaBase = reinterpret_cast<uintptr_t>(hMod);
+    int ptrSlots = 0, hitSlots = 0;
+    ConsoleMsg("P2DS: sprite: vtfields: matsys=%p, scanning slots 0..400 for member getters (read-only)\n", ms);
+    for (int i = 0; i <= 400; ++i) {
+        const uintptr_t fn = vt[i];
+        if (!IsExecutablePtr(reinterpret_cast<const void*>(fn))) continue;
+        unsigned char b[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+        __try {
+            const unsigned char* code = reinterpret_cast<const unsigned char*>(fn);
+            for (int k = 0; k < 8; ++k) b[k] = code[k];
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+            continue;
+        }
+        int off = -1;
+        bool isPtr = false;
+        if (b[0] == 0x8B && b[1] == 0x01 && b[2] == 0xC3) { off = 0; isPtr = true; }
+        else if (b[0] == 0x8B && (b[1] & 0xC7) == 0x41 && b[2] == 0xC3) { off = b[2]; isPtr = true; }
+        else if (b[0] == 0x8B && b[1] == 0x81 && b[6] == 0xC3) { off = (int)(b[2] | (b[3] << 8) | (b[4] << 16) | ((unsigned)b[5] << 24)); isPtr = true; }
+        if (isPtr) ++ptrSlots;
+        if (!isPtr || off < 0 || off > 0x4000) continue;
+        const void* fieldAddr = reinterpret_cast<const char*>(ms) + off;
+        void* value = nullptr;
+        __try {
+            value = *reinterpret_cast<void* const*>(fieldAddr);
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+            continue;
+        }
+        char modName[96];
+        void* objVt = nullptr;
+        if (value && IsReadablePtr(value)) {
+            __try { objVt = *reinterpret_cast<void* const*>(value); } __except (EXCEPTION_EXECUTE_HANDLER) { objVt = nullptr; }
+        }
+        WrModuleOfPtr(value, modName, sizeof(modName));
+        if (!value) continue;
+        ++hitSlots;
+        ConsoleMsg("P2DS: sprite: vtfields: slot %d rva=%p off=0x%04X value=%p vt=%p in=%s\n",
+                   i, reinterpret_cast<void*>(fn - rvaBase), off, value, objVt, modName[0] ? modName : "?");
+    }
+    ConsoleMsg("P2DS: sprite: vtfields: %d pointer-getter slots, %d of them hold a non-null member value\n",
+               ptrSlots, hitSlots);
+}
+// 第十批(玩家 m03435 选了"零风险只读扫描"): 全虚表里找**叶子函数** —— 没有 `push ebp` 栈帧、
+// 前 12 字节里没有 call/jmp、16 字节内就 `ret`. `GetRenderContext` 那种"先取数组基址、再按下标取"
+// 的写法正好落在这类里, 而且一眼能从字节看出是不是 `mov eax,[ecx+d]` 开头. 只读, 不调用.
+// 只看"第一条指令是从 [ecx+disp] 取数"(rm 字段 = 001), reg 是谁都行 ——
+// 0x49 是 `mov ecx,[ecx+d8]`, 0x81 是 `mov eax,[ecx+d32]`, 0x89 是 `mov ecx,[ecx+d32]`, 都是候选写法.
+int WrDecodeFirstLoad(const unsigned char* b, int* outOff) {
+    *outOff = 0;
+    if ((b[0] != 0x8B) && (b[0] != 0x8A)) return 0;
+    const int mod = (b[1] >> 6) & 3;
+    const int rm  = b[1] & 7;
+    if (rm != 1) return 0;                      // 001 = [ecx]
+    if (mod == 0) { *outOff = 0; return 1; }
+    if (mod == 1) { *outOff = b[2]; return 1; }
+    if (mod == 2) { *outOff = (int)(b[2] | (b[3] << 8) | (b[4] << 16) | ((unsigned)b[5] << 24)); return 1; }
+    return 0;
+}
+
+void WrVtLeaf(const char* arg) {
+    const int startSlot = (arg && arg[0]) ? atoi(arg) : 0;
+    void* ms = g_WrMatSys ? g_WrMatSys : GetInterface("materialsystem.dll", "VMaterialSystem080");
+    if (!ms) { ConsoleMsg("P2DS: sprite: vtleaf: no VMaterialSystem080\n"); return; }
+    g_WrMatSys = ms;
+    uintptr_t* vt = *reinterpret_cast<uintptr_t**>(ms);
+    if (!vt) { ConsoleMsg("P2DS: sprite: vtleaf: null vtable\n"); return; }
+    HMODULE hMod = GetModuleHandleA("materialsystem.dll");
+    const uintptr_t rvaBase = reinterpret_cast<uintptr_t>(hMod);
+    int printed = 0;
+    ConsoleMsg("P2DS: sprite: vtleaf: scanning slots %d..400 for leaf functions (read-only, nothing is called)\n", startSlot);
+    for (int i = startSlot; i <= 400; ++i) {
+        if (printed >= 80) {
+            ConsoleMsg("P2DS: sprite: vtleaf: stopped at 80 lines - rerun p2ds_sprite vtleaf %d to continue\n", i);
+            break;
+        }
+        const uintptr_t fn = vt[i];
+        if (!IsExecutablePtr(reinterpret_cast<const void*>(fn))) continue;
+        unsigned char b[16] = {0};
+        __try {
+            const unsigned char* code = reinterpret_cast<const unsigned char*>(fn);
+            for (int k = 0; k < 16; ++k) b[k] = code[k];
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+            continue;
+        }
+        int off = 0;
+        const int isLoad = WrDecodeFirstLoad(b, &off);
+        if (!isLoad) continue;
+        bool hasCallOrJmp = false, hasRet = false;
+        for (int k = 0; k < 12; ++k) if (b[k] == 0xE8 || b[k] == 0xE9) hasCallOrJmp = true;
+        for (int k = 2; k < 16; ++k) if (b[k] == 0xC3) hasRet = true;
+        if (hasCallOrJmp || !hasRet) continue;
+        ++printed;
+        ConsoleMsg("P2DS: sprite: vtleaf: slot %d rva=%p off=0x%04X bytes=%02X%02X%02X%02X%02X%02X%02X%02X%02X%02X%02X%02X\n",
+                   i, reinterpret_cast<void*>(fn - rvaBase), off,
+                   b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7], b[8], b[9], b[10], b[11]);
+    }
+    ConsoleMsg("P2DS: sprite: vtleaf: %d leaf loaders printed\n", printed);
+}
+void SpriteRvProbeTickInner() {
+    if (g_WrAuto) {
+        const ULONGLONG nowW = GetTickCount64();
+        if (nowW < g_WrAutoStepAt) return;
+        if (g_WrAutoNext > g_WrAutoTo) {
+            ConsoleMsg("P2DS: sprite: wrctx auto: no slot in %d..%d returned a materialsystem object\n",
+                       g_WrAutoFrom, g_WrAutoTo);
+            g_WrAuto = false;
+            return;
+        }
+        // 一次只调一个槽, 而且**先打再调**: 万一这个槽把进程带走, 最后一行就是凶手.
+        const int slot = g_WrAutoNext;
+        ++g_WrAutoNext;
+        g_WrAutoStepAt = nowW + 300;
+        ConsoleMsg("P2DS: sprite: wrctx: trying slot %d (if the log stops here, that slot killed the process)\n", slot);
+        if (WrTryCtx(slot, false)) {
+            ConsoleMsg("P2DS: sprite: wrctx auto: slot %d is the render-context getter (ctx=%p)\n", slot, g_WrCtx);
+            g_WrAuto = false;
+            return;
+        }
+        return;
+    }
+    if (!g_RvAuto) return;
+    const ULONGLONG now = GetTickCount64();
+    if (g_RvAutoStepAt == 0) {
+        char buf[16];
+        snprintf(buf, sizeof(buf), "%d", g_RvAutoFrom);
+        SpriteRvProbe(buf);
+        g_RvAutoSlot   = g_RvAutoFrom;
+        g_RvAutoStepAt = now + 400;
+        return;
+    }
+    if (now < g_RvAutoStepAt) return;
+    if (g_SpriteRvSlot >= 0 && g_SpriteRvCalls > 0) {
+        ConsoleMsg("P2DS: sprite: rvprobe auto: slot %d was called %ld time(s) in 400 ms -> that is the "
+                   "per-frame render-view hook\n", g_SpriteRvSlot, g_SpriteRvCalls);
+        SpriteRvProbe("off");
+        g_RvAuto = false;
+        return;
+    }
+    const int next = g_RvAutoSlot + 1;
+    SpriteRvProbe("off");
+    if (next > g_RvAutoTo) {
+        ConsoleMsg("P2DS: sprite: rvprobe auto: done - no slot in %d..%d was called (nothing virtual on this "
+                   "path fires per frame)\n", g_RvAutoFrom, g_RvAutoTo);
+        g_RvAuto = false;
+        return;
+    }
+    char buf[16];
+    snprintf(buf, sizeof(buf), "%d", next);
+    SpriteRvProbe(buf);
+    g_RvAutoSlot   = next;
+    g_RvAutoStepAt = GetTickCount64() + 400;
+}
+
+// 玩家 m02988: 准星被压时, 先看这一帧是谁画的精灵(见 g_SpriteDrawSrc 的说明).
+const char* SpriteDrawSrcName() {
+    switch (g_SpriteDrawSrc) {
+    case 1:  return "before UIPANELS (menus, below our UI)";
+    case 2:  return "before INGAMEPANELS (in a level, below the HUD/crosshair)";
+    case 3:  return "fallback after the engine pass (ON TOP of the HUD)";
+    default: return "nothing yet this session";
+    }
+}
+
 void SpriteDispatch(const char* sub, int nv, const char* const* av) {
+    // 玩家 m02958: 使用说明里写着 "status|diag", 但分派里没有这两个子命令, 敲 p2ds_sprite status 报未知子命令.
+    // 说明书写了什么就得能敲, 所以这两条当别名收下(status = 无参状态, diag 走顶层命令 p2ds_sprite_diag).
+    if (sub && _stricmp(sub, "status") == 0) { sub = nullptr; nv = 0; av = nullptr; }
     const char* const A0 = (nv >= 1) ? av[0] : nullptr;
     const char* const A1 = (nv >= 2) ? av[1] : nullptr;
     const char* const A2 = (nv >= 3) ? av[2] : nullptr;
@@ -4461,6 +5248,9 @@ void SpriteDispatch(const char* sub, int nv, const char* const* av) {
                    g_SpriteMat, g_SpriteTex,
                    g_SpriteTexW, g_SpriteTexH, g_SpriteTexReady ? 1 : 0,
                    g_SpriteTexMode[0] ? g_SpriteTexMode : "-", g_SpriteFlip ? 1 : 0);
+    ConsoleMsg("P2DS: sprite: last draw = %s; bracket=%d hookbad=%d inlevel=%d drewthispass=%d state=%d\n",
+        SpriteDrawSrcName(), g_BracketResolved ? 1 : 0, g_PaintHookBad ? 1 : 0,
+        g_InLevel ? 1 : 0, g_SpriteDrawnThisPass ? 1 : 0, g_SpriteLayer);
         ConsoleMsg("P2DS: sprite: pos=(%.1f,%.1f,%.1f) height=%.1f fov=%.2f drawn (from %s; live %.1f via %s) "
                    "eye=%.1f (live %.1f, engine %.1f from %s)%s\n",
                    g_SpritePos[0], g_SpritePos[1], g_SpritePos[2], g_SpriteHeight,
@@ -4500,6 +5290,10 @@ void SpriteDispatch(const char* sub, int nv, const char* const* av) {
                    g_SpriteHorrorDist, g_SpriteHorrorMinDist, g_SpriteHorrorCur,
                    g_SpriteHorrorStep, g_SpriteHorrorDelay, g_SpriteHorrorSpread, g_SpriteHorrorMoves,
                    g_SpriteHorrorSeen ? "in view" : "out of view");
+        ConsoleMsg("P2DS: sprite: near limit = %.0f units beyond its bounding sphere (0 = off), %d frame(s) pushed back\n",
+                   g_SpriteNearMin, g_SpriteNearClamps);
+        ConsoleMsg("P2DS: sprite: opacity = %d%%, near fade %.0f -> %.0f units (floor %d%% of it, start 0 = off)\n",
+                   g_SpriteOpacity, g_SpriteFadeStart, g_SpriteFadeEnd, g_SpriteFadeFloor);
         ConsoleMsg("P2DS: sprite: p2ds_path = %s, %d point(s), %d stop point(s), mode %s, %.2f s per segment (fallback %.0f u/s), next %d/%d, %u step(s)%s\n",
                    g_SpritePathHeld ? "holding at a stop point" : (g_SpritePathOn ? "walking" : "stopped"),
                    g_SpritePathCount, SpritePathStopCount(), SpritePathModeName(g_SpritePathMode),
@@ -4579,7 +5373,7 @@ void SpriteDispatch(const char* sub, int nv, const char* const* av) {
             ConsoleMsg("P2DS: sprite: chat overlay cost = %.3f ms/frame (60-frame average; %d frame(s) measured)\n",
                        g_ChatPerfMs, g_ChatPerfFrames);
         }
-    ConsoleMsg("P2DS: sprite: usage: p2ds_sprite <0|1|2|status|diag|list|front [dist]|at <x> <y> <z>|pin [scene]|height <u>|fov <deg>|eye <u>|live <0|1>|cvars|zoom <0|1>|engproj <0|1>|engproj_probe|mat <path>|reload|flip|stance <upright|camera>|poly <0|1>|occ <0|1>|layer <0|1>|follow <0|1|2|3>|horror <0|1>|horror_watson|say [sec] <text...>>\n");
+    ConsoleMsg("P2DS: sprite: usage: p2ds_sprite <0|1|2|probe3d|rvprobe|status|diag|list|front [dist]|at <x> <y> <z>|pin [scene]|height <u>|fov <deg>|eye <u>|live <0|1>|cvars|zoom <0|1>|engproj <0|1>|engproj_probe|mat <path>|reload|flip|stance <upright|camera>|poly <0|1>|occ <0|1>|layer <0|1>|follow <0|1|2|3>|horror <0|1>|horror_watson|nearmin <0..512>|alpha <0..100>|fade <start> [end] [floor]|say [sec] <text...>>\n");
         // 第九十七轮(玩家 m01079): 每个子命令都有独立的顶层命令, 状态页里直接给名字
         ConsoleMsg("P2DS: sprite: top-level shortcuts exist for the common ones: p2ds_sprite_on / _off / _status / _diag / _fov / _eye / _live / _occ ... (p2ds_sprite_list prints all of them)\n");
         ConsoleMsg("P2DS: sprite:   1|0 = draw on/off (saved to settings.cfg; the settings panel has the same switch); front [dist] = place dist units ahead (default 200)\n");
@@ -4621,10 +5415,31 @@ void SpriteDispatch(const char* sub, int nv, const char* const* av) {
         // 第一百零二轮(玩家 m01953): 恐怖跟随 —— "被看着就冻住, 看不见就贴到你背后"
         ConsoleMsg("P2DS: sprite:   horror <0|1> = freeze while you look at it, teleport behind you (out of sight) when you look away; horror_min / _step / _spread tune it (distance and delay are fixed since round 125), horror_now / _reset for testing; horror_watson = the Sherlock Holmes / Watson off-screen teleport homage (150 units, same distance every time, no delay)\n");
         ConsoleMsg("P2DS: sprite:   reload = re-read vmt/vtf from disk (after editing the files); flip = toggle vertical flip\n");
+        ConsoleMsg("P2DS: sprite:   nearmin <0..512> = keep the sprite at least this many units beyond its bounding sphere when drawing (default %.0f, 0 = off). Closer than that it would warp as you turn, so only its drawn position is pushed back - the real position, follow mode and paths are untouched\n", g_SpriteNearMin);
+        ConsoleMsg("P2DS: sprite:   alpha <0..100> = base opacity (default %d%%); fade <start> [end] [floor%%] = get fainter as you walk in: full opacity beyond <start> units, down to <floor>%% of it at <end> units (default %.0f -> %.0f, floor %d%%, start 0 = off)\n", g_SpriteOpacity, g_SpriteFadeStart, g_SpriteFadeEnd, g_SpriteFadeFloor);
         ConsoleMsg("P2DS: sprite:   eye <units> = eye height used by the 2D projection (default 64)\n");
         ConsoleMsg("P2DS: sprite:   occ <0|1|glass <0|1>|surface [clear]> = occlusion of the 2D sprite (on by default: world brushes, static props and entities; %d bands, refreshed every frame the view changes and at least every %d ms)\n",
                    P2DS_SPRITE_BANDS_DEF, (int)kOccMaxAgeMs);
         ConsoleMsg("P2DS: sprite:   occ glass 0 makes glass/water/grate block again (round 125: the number of bands, the ray rate and the entity tier are fixed); surface lists every surface the traces have hit\n");
+        ConsoleMsg("P2DS: sprite:   probe3d = read only: list the material-system / render-view interface strings this build has, and whether we can get them (nothing installed)\n");
+        ConsoleMsg("P2DS: sprite:   rvprobe <list|<slot>|off>> = find the render-view slot that runs once per frame (step 1 of drawing inside the engine 3D pass); list = dump the vtable, a number = put a call counter on that slot, off = restore\n");
+    ConsoleMsg("P2DS: sprite:   vtscan [from [to]] = read-only: dump the material-system vtable slots with their first bytes,"
+               " so a getter (mov eax,[ecx+d8]; ret) can be spotted without calling anything.\n");
+    ConsoleMsg("P2DS: sprite:   vtfields = read-only: for every vtable slot that is a plain member getter, print the member"
+               " offset and the value it currently holds (no function is called).\n");
+    ConsoleMsg("P2DS: sprite:   vtleaf [from] = read-only: list the vtable slots whose function is a framesless loader"
+               " (mov reg,[ecx+d] ... ret), which is what an array+index getter compiles to.\n");
+    ConsoleMsg("P2DS: sprite:   wrctx <slot|auto> = call one slot and see whether it hands back the render context; the header math"
+               " puts GetRenderContext at slot 117 (IAppSystem 8 + IMaterialSystem 109). A wrong slot may take the process down.\n");
+        return;
+    }
+    if (strcmp(sub, "wrctx") == 0) { WrCtxProbe(nv >= 1 ? A0 : nullptr); return; }
+    if (strcmp(sub, "vtscan") == 0) { WrVtScan(nv >= 1 ? A0 : nullptr); return; }   // 第百六十二轮第八批: 只读扫虚表
+    if (strcmp(sub, "vtfields") == 0) { WrVtFields(); return; }                        // 第九批: 只读找"成员 getter"
+    if (strcmp(sub, "vtleaf") == 0) { WrVtLeaf(nv >= 1 ? A0 : nullptr); return; }         // 第十批: 只读找叶子函数(含数组+下标写法)
+    if (strcmp(sub, "rvprobe") == 0) { SpriteRvProbe(nv >= 1 ? A0 : nullptr); return; }
+    if (strcmp(sub, "probe3d") == 0) {
+        SpriteProbe3D();
         return;
     }
     if (strcmp(sub, "2") == 0) {
@@ -4911,6 +5726,72 @@ void SpriteDispatch(const char* sub, int nv, const char* const* av) {
         if (m > g_SpriteHorrorDist) m = g_SpriteHorrorDist;
         g_SpriteHorrorMinDist = m;
         ConsoleMsg("P2DS: sprite: horror min dist = %.0f (it never comes closer than this)\n", g_SpriteHorrorMinDist);
+        return;
+    }
+    if (_stricmp(sub, "nearmin") == 0) {
+        if (nv < 1 || !A0 || !A0[0]) {
+            ConsoleMsg("P2DS: sprite: near limit = %.0f units beyond its bounding sphere, %d frame(s) pushed back "
+                       "(usage: p2ds_sprite nearmin <0..512>, 0 = off)\n", g_SpriteNearMin, g_SpriteNearClamps);
+            return;
+        }
+        float m = (float)atof(A0);
+        if (m < 0.0f)   m = 0.0f;
+        if (m > 512.0f) m = 512.0f;
+        g_SpriteNearMin = m;
+        if (m <= 0.0f) {
+            ConsoleMsg("P2DS: sprite: near limit OFF - it can come right up to you (and will warp when it does)\n");
+        } else {
+            ConsoleMsg("P2DS: sprite: near limit = %.0f units beyond its bounding sphere - closer than that it is only "
+                       "pushed back for drawing, its real position does not move\n", g_SpriteNearMin);
+        }
+        return;
+    }
+    if (_stricmp(sub, "alpha") == 0) {
+        if (nv < 1 || !A0 || !A0[0]) {
+            ConsoleMsg("P2DS: sprite: opacity = %d%% (usage: p2ds_sprite alpha <0..100>)\n", g_SpriteOpacity);
+            return;
+        }
+        int a = atoi(A0);
+        if (a < 0)   a = 0;
+        if (a > 100) a = 100;
+        g_SpriteOpacity = a;
+        ConsoleMsg("P2DS: sprite: opacity = %d%%%s\n", g_SpriteOpacity,
+                   (a == 0) ? " (invisible - use 1..100 to see it again)" : "");
+        return;
+    }
+    if (_stricmp(sub, "fade") == 0) {
+        // 三个都可省略: 不带参只打印; 1 个参数 = 只改起点; 2 个 = 起点 + 终点; 3 个 = 再改最淡保留量
+        if (nv < 1 || !A0 || !A0[0]) {
+            ConsoleMsg("P2DS: sprite: near fade: full opacity beyond %.0f units, fading from %.0f down to %.0f, "
+                       "never below %d%% of %d%% (usage: p2ds_sprite fade <start> [end] [floor%%], start 0 = off)\n",
+                       g_SpriteFadeStart, g_SpriteFadeStart, g_SpriteFadeEnd, g_SpriteFadeFloor, g_SpriteOpacity);
+            return;
+        }
+        float f0 = (float)atof(A0);
+        if (f0 < 0.0f)   f0 = 0.0f;
+        if (f0 > 2000.0f) f0 = 2000.0f;
+        float f1 = g_SpriteFadeEnd;
+        if (nv >= 2 && A1 && A1[0]) {
+            f1 = (float)atof(A1);
+            if (f1 < 0.0f)    f1 = 0.0f;
+            if (f1 > 2000.0f) f1 = 2000.0f;
+        }
+        int fl = g_SpriteFadeFloor;
+        if (nv >= 3 && A2 && A2[0]) {
+            fl = atoi(A2);
+            if (fl < 0)   fl = 0;
+            if (fl > 100) fl = 100;
+        }
+        if (f0 > 0.0f && f1 >= f0) f1 = (f0 > 8.0f) ? (f0 - 8.0f) : 0.0f;
+        g_SpriteFadeStart = f0;
+        g_SpriteFadeEnd   = f1;
+        g_SpriteFadeFloor = fl;
+        if (f0 <= 0.0f) {
+            ConsoleMsg("P2DS: sprite: near fade OFF - opacity stays at %d%% at any distance\n", g_SpriteOpacity);
+        } else {
+            ConsoleMsg("P2DS: sprite: near fade: %.0f%% up to %.0f units, then down to %d%% of it at %.0f units and closer\n",
+                       (float)g_SpriteOpacity, g_SpriteFadeStart, g_SpriteFadeFloor, g_SpriteFadeEnd);
+        }
         return;
     }
     if (_stricmp(sub, "horror_step") == 0) {

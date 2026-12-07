@@ -13,11 +13,13 @@ bool CreateConVarObj(ConVar* v, FnChangeCallback_t cb) {
     if (!create) return false;
     create(v, v->m_pszName, v->m_pszDefaultValue, v->m_nFlags, v->m_pszHelpString,
            v->m_bHasMin, v->m_fMinVal, v->m_bHasMax, v->m_fMaxVal, cb);
+    ++g_ConVarCreated;
     return true;
 }
 
 void DestroyConVarObj(ConVar* v) {
     if (!v) return;
+    ++g_ConVarDestroyed;
     if (g_pCVar && UnregisterConCommand) {
         UnregisterConCommand(g_pCVar, v);
     }
@@ -96,6 +98,12 @@ void OnDevModeChanged(void* var, const char* pOldValue, float flOldValue) {
     p2dsagent::SetShellPolicy(g_AllowCmd, g_DevMode);
     ConsoleMsg("P2DS: dev mode (manual-turn autoplay) %s\n",
                g_DevMode ? "ON" : "OFF");
+    // 第百九十五轮: 关掉手动回合制要自己把观察接回来 —— 以前停在"没有观察也没有"
+    // "请求在跑"的空转状态, 只能再发一句话才会动.
+    if (!g_DevMode && g_AutoPlayLoop && !g_AutoWatchPending && !InterjectBlocked()) {
+        AutoPlayWatchStart();
+        ConsoleMsg("P2DS: autoplay: watching resumed\n");
+    }
 }
 
 // p2ds_allowcmd 变更回调(第九十二轮, 2026-11-18): <<CMD:>> Windows shell 开关.
@@ -149,7 +157,7 @@ void OnSearchChanged(void* var, const char* pOldValue, float flOldValue) {
     // 第百四十一轮: 这里原来打一行 "search mode = N"; 现在的值是 p2ds_ui_status 的 cvars 行
 }
 
-// p2ds_frames 变更回调: 钳制 0..8 并保存(v0.6.0 多帧历史)
+// p2ds_frames 变更回调: 钳制 0..80 并保存(v0.6.0 多帧历史; 第百九十二轮起默认整窗; 第百九十五轮窗口 80)
 void OnFramesChanged(void* var, const char* pOldValue, float flOldValue) {
     if (g_InVarCallback || !g_VarFrames || !g_KeyInitDone) return;
     int v = atoi(g_VarFrames->m_pszString ? g_VarFrames->m_pszString : "");
@@ -184,6 +192,279 @@ void OnUnlockPlayersChanged(void* var, const char* pOldValue, float flOldValue) 
     g_InVarCallback = false;
     p2dsunlock::Configure(mode);
     if (mode != 0) p2dsunlock::InstallIfNeeded();
+}
+
+// p2ds_gel 变更回调(第百八十六轮): 打开就改引擎那两处"这张图要不要喷"的机器码, 关掉就逐字节还原.
+// **不写 settings.cfg**, 每次启动都是关; 打开的当次不动当前地图(光图页已按"没凝胶"分配完),
+// 下一次进图才生效. 失败时一个字节都不改, 状态看 p2ds_ui_status 的 cvar gel 行.
+void OnGelChanged(void* var, const char* pOldValue, float flOldValue) {
+    if (g_InVarCallback || !g_VarGel || !g_KeyInitDone) return;
+    const char* txt = g_VarGel->m_pszString ? g_VarGel->m_pszString : "";
+    int mode = atoi(txt);
+    if (mode < 0) mode = 0;
+    if (mode > 1) mode = 1;
+    g_GelPaint = (mode != 0);
+    g_InVarCallback = true;
+    {
+        char modeBuf[8];
+        snprintf(modeBuf, sizeof(modeBuf), "%d", mode);
+        SetVarString(g_VarGel, modeBuf);
+    }
+    g_InVarCallback = false;
+    p2dsgel::Configure(mode);
+    if (mode != 0) {
+        p2dsgel::InstallIfNeeded();
+        // 第两百二十轮之六(玩家 m09021 实测): 在关卡内打开颜料, 当前这张图还没按"有颜料"重进过 ——
+        // 现在写下来的存档是"无颜料世界"的, 以后开着颜料读它, 引擎复原实体会断言
+        // (portal2_assert_*.mdmp). 引擎的颜料注册在 CM_LoadMap 里, 早于任何插件回调, 拦不住;
+        // 所以这里只把规则说出来, 让玩家当场就知道该重进地图.
+        if (g_InLevel && g_CurLevelName[0]) {
+            char tip[512];
+            snprintf(tip, sizeof(tip),
+                     Tr("Paint is on: reload %s before you save - loading a save made now can assert inside the engine while paint is forced on"),
+                     g_CurLevelName);
+            AddChatLine(false, tip);
+        }
+    }
+}
+
+// p2ds_ui_hold 变更回调(第百九十三轮): 换场景后按住多久不画. 0..10000 ms, 默认 1500
+// **不写 settings.cfg** —— 这是给玩家试"能不能更短"的实验旋钮, 默认值仍是实测过的 3 秒.
+void OnUiHoldChanged(void* var, const char* pOldValue, float flOldValue) {
+    if (g_InVarCallback || !g_VarUiHold || !g_KeyInitDone) return;
+    int ms = atoi(g_VarUiHold->m_pszString ? g_VarUiHold->m_pszString : "");
+    if (ms < 0) ms = 0;
+    if (ms > 10000) ms = 10000;
+    g_UiRebuildHoldMs = static_cast<DWORD>(ms);
+    g_InVarCallback = true;
+    {
+        char buf[16];
+        snprintf(buf, sizeof(buf), "%d", ms);
+        SetVarString(g_VarUiHold, buf);
+    }
+    g_InVarCallback = false;
+}
+
+// p2ds_fileid 变更回调(第百九十轮): 1 = 截图先传 Files API 换 file_id, 之后每轮只传 id;
+// 0 = 老行为(每轮把整张图 base64 重发). **不写 settings.cfg**, 每次启动都是开.
+// 关掉只影响之后的请求; 开着的时候任何一步失败都会自动退回内联 base64.
+void OnFileIdChanged(void* var, const char* pOldValue, float flOldValue) {
+    if (g_InVarCallback || !g_VarFileId || !g_KeyInitDone) return;
+    int mode = atoi(g_VarFileId->m_pszString ? g_VarFileId->m_pszString : "");
+    if (mode < 0) mode = 0;
+    if (mode > 1) mode = 1;
+    g_FileIdOn = (mode != 0);
+    g_InVarCallback = true;
+    {
+        char modeBuf[8];
+        snprintf(modeBuf, sizeof(modeBuf), "%d", mode);
+        SetVarString(g_VarFileId, modeBuf);
+    }
+    g_InVarCallback = false;
+    p2dsnet::SetFileIdUploadEnabled(g_FileIdOn);
+}
+
+// p2ds_heapcheck 变更回调: 第百九十四轮加的诊断开关, 第两百零二轮起默认开(玩家 m05219). 关掉就不用翻堆.
+// 第两百零三轮之二: 2 = 自检(玩家 m05449 想知道坏了要做什么、提示长什么样) —— 不翻堆,
+// 只写一份"这是自检"的 crash\heap_test.txt 并往聊天卡片排一条示例提示, 随后把 cvar 归一回 1.
+void OnHeapCheckChanged(void* var, const char* pOldValue, float flOldValue) {
+    if (g_InVarCallback || !g_VarHeapCheck || !g_KeyInitDone) return;
+    int mode = atoi(g_VarHeapCheck->m_pszString ? g_VarHeapCheck->m_pszString : "");
+    if (mode < 0) mode = 0;
+    if (mode > 2) mode = 2;
+    const bool selfTest = (mode == 2);
+    if (selfTest) mode = 1;
+    g_InVarCallback = true;
+    {
+        char modeBuf[8];
+        snprintf(modeBuf, sizeof(modeBuf), "%d", mode);
+        SetVarString(g_VarHeapCheck, modeBuf);
+    }
+    g_InVarCallback = false;
+    p2dsheap::SetEnabled(mode != 0);
+    if (selfTest) p2dsheap::SelfTest();
+}
+
+// p2ds_stream 变更回调(第百九十九轮): 1 = 请求带 stream:true 走 SSE(打字机效果);
+// 0 = 老行为(等整份回复). **不写 settings.cfg**, 每次启动都是开.
+// 服务端不认流式时 P2dsNet 自己会退回非流式, 所以这里只管开关.
+void OnStreamChanged(void* var, const char* pOldValue, float flOldValue) {
+    if (g_InVarCallback || !g_VarStream || !g_KeyInitDone) return;
+    int mode = atoi(g_VarStream->m_pszString ? g_VarStream->m_pszString : "");
+    if (mode < 0) mode = 0;
+    if (mode > 1) mode = 1;
+    g_StreamOn = (mode != 0);
+    g_InVarCallback = true;
+    {
+        char modeBuf[8];
+        snprintf(modeBuf, sizeof(modeBuf), "%d", mode);
+        SetVarString(g_VarStream, modeBuf);
+    }
+    g_InVarCallback = false;
+    p2dsnet::SetStreamEnabled(g_StreamOn);
+}
+
+// p2ds_thinkwin 变更回调(第百九十九轮): 0 = 不显示思考窗口 / 1 = 只在暂停菜单 / 2 = 一直显示.
+// 只影响绘制, 不影响请求(思考内容本来就在收). 不写 settings.cfg.
+void OnThinkChanged(void* var, const char* pOldValue, float flOldValue) {
+    if (g_InVarCallback || !g_VarThink || !g_KeyInitDone) return;
+    int mode = atoi(g_VarThink->m_pszString ? g_VarThink->m_pszString : "");
+    if (mode < 0) mode = 0;
+    if (mode > 2) mode = 2;
+    g_ThinkMode = mode;
+    g_InVarCallback = true;
+    {
+        char modeBuf[8];
+        snprintf(modeBuf, sizeof(modeBuf), "%d", mode);
+        SetVarString(g_VarThink, modeBuf);
+    }
+    g_InVarCallback = false;
+}
+
+// 第两百零七轮(玩家 m06075): 空间资源回收开关. 1 = 离开视野的截图连服务端副本一起删;
+// 0 = 只把记录丢掉, 一个文件都不碰(想自己留图时用). 不写 settings.cfg.
+void OnReclaimChanged(void* var, const char* pOldValue, float flOldValue) {
+    if (g_InVarCallback || !g_VarReclaim || !g_KeyInitDone) return;
+    const bool on = IsTruthy(g_VarReclaim->m_pszString);
+    g_ReclaimOn = on;
+    g_InVarCallback = true;
+    SetVarString(g_VarReclaim, on ? "1" : "0");
+    g_InVarCallback = false;
+    p2dsnet::SetScreenshotReclaimEnabled(on);
+    if (!on) ConsoleMsg("P2DS: reclaim: off - screenshots are kept on disk\n");
+}
+
+// ---------------------------------------------------------------------------
+// 第两百零一轮(玩家 m04534): 回血 / 摔落伤害做成插件变量(实现见 p2ds\src\P2dsRules.cpp).
+//   回血 = 写引擎自己的 sv_regeneration_wait_time 与 sv_regeneration_force_on —— 后者带
+//   change 回调, 回调按值把全局实体 player_regenerates_health 设成 ON/OFF, 所以"关回血"
+//   就是把这个 cvar 写 0. 摔伤 = 换规则对象虚表第 62 槽(FlPlayerFallDamage), 伤害/音效/
+//   死亡全由引擎自己做. 两条都持久化(和其他玩法开关一样).
+// ---------------------------------------------------------------------------
+// ---------------------------------------------------------------------------
+// 第两百零九轮(玩家 m06974): 界面语言 p2ds_lang. 0 = English, 1 = 中文(默认),
+// 2 = 日本語 / 3 = Русский(第两百一十五轮预留, 玩家 m07753). 归一化回写 + 写盘,
+// 立刻生效(绘制处每帧读 g_Lang, 不用重载). 没有词表的语言直接拒绝并说明, 不改成半吊子状态.
+// ---------------------------------------------------------------------------
+void OnLangChanged(void* var, const char* pOldValue, float flOldValue) {
+    if (g_InVarCallback || !g_VarLang || !g_KeyInitDone) return;
+    int v = atoi(g_VarLang->m_pszString);
+    if (v < 0 || v >= P2DS_LANG_COUNT) v = P2DS_LANG_ZH;
+    if (!LangReady(v)) {
+        ConsoleMsg("P2DS: lang: %s has no translation yet (slot %d is reserved) - staying at %s\n",
+                   LangName(v), v, LangName(g_Lang));
+        v = g_Lang;
+    }
+    g_Lang = v;
+    char buf[8];
+    snprintf(buf, sizeof(buf), "%d", g_Lang);
+    g_InVarCallback = true;
+    SetVarString(g_VarLang, buf);
+    g_InVarCallback = false;
+    SaveSettings();
+    ConsoleMsg("P2DS: lang: %s (p2ds_lang %d)\n", LangName(g_Lang), g_Lang);
+}
+
+// 第两百一十七轮: 漏翻审计开关(默认关, 不进 settings.cfg). 开了之后被画到屏幕、词表里
+// 又没有的整句会在控制台留一行, 用来在加完新文案之后扫一遍漏翻.
+void OnLangAuditChanged(void* var, const char* pOldValue, float flOldValue) {
+    if (g_InVarCallback || !g_VarLangAudit || !g_KeyInitDone) return;
+    const bool on = IsTruthy(g_VarLangAudit->m_pszString);
+    g_LangAudit = on;
+    g_InVarCallback = true;
+    SetVarString(g_VarLangAudit, on ? "1" : "0");
+    g_InVarCallback = false;
+    ConsoleMsg("P2DS: lang: audit %s (untranslated UI lines are logged, at most 64)\n", on ? "on" : "off");
+}
+
+// 第两百一十八轮: 退出期诊断开关(默认关, 不进 settings.cfg). 打开 = DLL 钉在进程里 +
+// 卸载时不收回黑匣子, 这样"插件卸载之后"的崩溃也会落一份带模块名的报告.
+void OnCrashPinChanged(void* var, const char* pOldValue, float flOldValue) {
+    if (g_InVarCallback || !g_VarCrashPin || !g_KeyInitDone) return;
+    const bool on = IsTruthy(g_VarCrashPin->m_pszString);
+    g_CrashPin = on;
+    g_InVarCallback = true;
+    SetVarString(g_VarCrashPin, on ? "1" : "0");
+    g_InVarCallback = false;
+    p2dscrash::SetPinMode(on);
+}
+
+void OnRegenChanged(void* var, const char* pOldValue, float flOldValue) {
+    if (g_InVarCallback || !g_VarRegen || !g_KeyInitDone) return;
+    bool v = IsTruthy(g_VarRegen->m_pszString);
+    g_RegenOn = v;
+    g_InVarCallback = true;
+    SetVarString(g_VarRegen, v ? "1" : "0");
+    g_InVarCallback = false;
+    p2dsrules::ApplyRegen(g_RegenOn, g_RegenWait);
+    SaveSettings();
+}
+
+void OnRegenWaitChanged(void* var, const char* pOldValue, float flOldValue) {
+    if (g_InVarCallback || !g_VarRegenWait || !g_KeyInitDone) return;
+    float v = g_VarRegenWait->m_pszString ? (float)atof(g_VarRegenWait->m_pszString) : g_RegenWait;
+    if (!(v >= 0.0f)) v = 0.0f;
+    if (v > 60.0f) v = 60.0f;
+    g_RegenWait = v;
+    g_InVarCallback = true;
+    {
+        char buf[32];
+        snprintf(buf, sizeof(buf), "%.2f", (double)v);
+        SetVarString(g_VarRegenWait, buf);
+    }
+    g_InVarCallback = false;
+    p2dsrules::ApplyRegen(g_RegenOn, g_RegenWait);
+    SaveSettings();
+}
+
+void OnFallDamageChanged(void* var, const char* pOldValue, float flOldValue) {
+    if (g_InVarCallback || !g_VarFallDamage || !g_KeyInitDone) return;
+    bool v = IsTruthy(g_VarFallDamage->m_pszString);
+    g_FallDamageOn = v;
+    g_InVarCallback = true;
+    SetVarString(g_VarFallDamage, v ? "1" : "0");
+    g_InVarCallback = false;
+    if (v) {
+        p2dsrules::InstallFallDamage(g_FallSafeSpeed, g_FallScale);
+        ConsoleMsg("P2DS: fall damage: %s\n", p2dsrules::FallNote());
+    } else {
+        p2dsrules::RemoveFallDamage();
+    }
+    SaveSettings();
+}
+
+void OnFallSafeChanged(void* var, const char* pOldValue, float flOldValue) {
+    if (g_InVarCallback || !g_VarFallSafe || !g_KeyInitDone) return;
+    float v = g_VarFallSafe->m_pszString ? (float)atof(g_VarFallSafe->m_pszString) : g_FallSafeSpeed;
+    if (!(v >= 0.0f)) v = 580.0f;
+    if (v > 4096.0f) v = 4096.0f;
+    g_FallSafeSpeed = v;
+    g_InVarCallback = true;
+    {
+        char buf[32];
+        snprintf(buf, sizeof(buf), "%.1f", (double)v);
+        SetVarString(g_VarFallSafe, buf);
+    }
+    g_InVarCallback = false;
+    p2dsrules::SetFallParams(g_FallSafeSpeed, g_FallScale);
+    SaveSettings();
+}
+
+void OnFallScaleChanged(void* var, const char* pOldValue, float flOldValue) {
+    if (g_InVarCallback || !g_VarFallScale || !g_KeyInitDone) return;
+    float v = g_VarFallScale->m_pszString ? (float)atof(g_VarFallScale->m_pszString) : g_FallScale;
+    if (!(v >= 0.0f)) v = 0.2252f;
+    if (v > 10.0f) v = 10.0f;
+    g_FallScale = v;
+    g_InVarCallback = true;
+    {
+        char buf[32];
+        snprintf(buf, sizeof(buf), "%.4f", (double)v);
+        SetVarString(g_VarFallScale, buf);
+    }
+    g_InVarCallback = false;
+    p2dsrules::SetFallParams(g_FallSafeSpeed, g_FallScale);
+    SaveSettings();
 }
 
 // p2ds_tts 变更回调: 归一化 0/1 并保存(v0.4.0 语音朗读开关)
@@ -434,6 +715,7 @@ void OnPaintModeChanged(void* var, const char* pOldValue, float flOldValue) {
     g_InVarCallback = false;
     ConsoleMsg("P2DS: paint mode = %d (%s)\n", v,
                v == 1 ? "panel-driven path"
-                      : (v == 2 ? "forced per-frame Paint" : "auto"));
+                      : (v == 2 ? "forced per-frame Paint"
+                                : "auto"));
 }
 

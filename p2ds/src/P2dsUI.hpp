@@ -49,6 +49,7 @@ void PollChat();
 // 情境系统(p2ds_scene_*): 在服务器帧求值条件并把动作排进命令通道(暂停时整轮跳过).
 // 必须在 p2dsagent::DrainConsoleCmds 之前调用, 动作才能在同一帧执行.
 void SceneTick(bool simulating);
+void SpriteRvProbeTick();
 
 // 识图(<<SEE:>>)结果轮询: 视觉模型描述回来后继续被挂起的工具循环(2026-08-23);
 // autoplay 观察循环的自动识图(截图后插件直调视觉模型)也走这里回传(2026-08-24)
@@ -65,5 +66,10 @@ void SpriteOnLevelInit(const char* mapName);
 // 第百五十八轮(玩家 m01108): 每次进图(含读档、含从菜单回到同一张图)都让情境的运行时重新计时 ——
 // 否则 "when map + warp + maxTriggers=1" 这种 "进图摆一次" 的情境在同一张图上只会触发第一次.
 void SceneOnLevelInit();
+
+// 第两百零一轮(玩家 m04534): 回血 / 摔落伤害做成插件变量(实现见 P2dsRules.cpp).
+// 换图时规则类会把 player_regenerates_health 重新设成 ON(引擎源码 portal_gamerules.cpp:106-109),
+// 所以每次进图都要把"关回血"再压一次; 摔伤那边规则对象是新换的, 也顺手重装钩子.
+void RulesOnLevelInit();
 
 } // namespace p2dsui

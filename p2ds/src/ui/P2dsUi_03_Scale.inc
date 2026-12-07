@@ -196,8 +196,9 @@ void PickUiScale() {
 
 // 弹窗高度(所有控件布局的基准): v0.4.0 因设置页新增"语音朗读"开关 + 音量滑条
 // + 音色切换 由 380 增高到 500(2026-11-14); 第六十三轮界面配色行 +36 -> 566;
-// 第六十五轮浓淡行 +36 -> 602. 改这里就知道要同步 ProcessInput 的命中框.
-#define P2DS_POPUP_H 602.0f
+// 第六十五轮浓淡行 +36 -> 602; 第两百一十六轮语言行 +34 -> 636.
+// 改这里就知道要同步 ProcessInput 的命中框.
+#define P2DS_POPUP_H 636.0f
 
 // 弹窗位置: 锚定在菜单栏正下方(无缝衔接), 随菜单栏移动; 菜单栏加宽后两者同宽对齐
 void CalcPopupPos(int& px, int& py) {
@@ -281,10 +282,13 @@ void SetVarString(ConVar* v, const char* value);
 // 前向声明: 对话浮层与相关入口(定义在后文的聊天输出区块, 绘制钩子/输入处理使用)
 void DrawChatOverlay();
 void ChatCardDragPoll();       // 第百四十三轮: 聊天卡片拖动(定义在 15_Hud.inc 末尾, UiFrameTick 每帧调)
+void PotatoTick();             // 第两百二十四轮: 土豆枪嘴部光(定义在 14g, 08_Draw 的 UiFrameTick 每帧调)
 void ChatScrollBarPoll();      // 第百四十三轮第三批: 聊天卡片滚动条拖动(同上)
 void DrawAsrBox();             // 语音输入悬浮框(v0.5.0: 录音/识别/结果); 定义同下
 void DrawAutoHud();            // 自动游玩进度 HUD(v0.6.0: 阶段/轮次/最近动作); 定义同下
 void DrawBusyHud();            // 普通模式工作状态条(第九十一轮: thinking / reading image / fetching page)
+// 第百九十九轮(流式输出): 右上角思考窗口 + 聊天卡片下方的正文尾巴(定义在 P2dsUi_15_Hud.inc)
+void DrawThinkingWindow();
 void SampleScreenMetrics();    // 第百一十七轮: 屏幕尺寸/UI 缩放采样(精灵画到引擎 UI 之前时也要先有它)
 void DrawWorldSprites();       // 世界坐标精灵(第七十三轮): 把 vmt 贴到世界坐标投影出来的屏幕矩形上
 // 第百五十五轮(玩家 m03406): 屏幕 UI 模式 —— 定义在 14_Sprite.inc, 08_Draw 与 12_ChatInput 都比它早.
@@ -295,6 +299,7 @@ bool SpriteUiCoversPoint(int mx, int my);  // 这个点是否落在它上面(拦
 void SpriteSaySet(const char* text);       // 第百五十六轮: p2ds_sprite say 的落点(秒数可选)
 void DrawSpriteSayBubble();                // 第百五十六轮: 挂在精灵头顶的说话气泡
 void SpriteUiPhysicsTick();                // 第百五十六轮: 甩出去之后的重力/反弹/摩擦
+void SpriteBandFadeTick();                 // 第百六十二轮: 每帧推进各带不透明度(玩家 m02820)
 bool SpritePlaceInFront(float dist);       // 第百五十八轮: 05_Settings 的三档开关要用(它比 14_Sprite 早)
 void DrawChatButton();
 // 第百三十三轮: 路线编辑器(开发者 UI). 定义在 14b_PathEditor.inc(14_Sprite 之后),
@@ -312,7 +317,25 @@ bool PathUiVisibleNow();                 // 面板此刻是否有可见的交互
 void PathEditorOpen(bool on);
 void CmdPathUi(const CCommand& args);
 // 第百五十三轮: 情境面板(定义在 14d_ScenePanel.inc, 比 07/08/12/15 都晚, 所以在这里声明)
+void DrawSceneZones();       // 第百六十一轮: 世界里的情境区域线框(定义在 14c, 08 比它早)
 void ScenePanelPoll();
+// 准星体系(第百六十四轮): 绘制在 08_Draw, 面板与命令在 14e
+void DrawCrosshairMark();
+void EntLabelTick();    // 第百八十一轮: 实体标签(客户端版 ent_text)的目标重选
+void DrawEntLabel();    // 第百八十一轮: 在准星实体头顶贴类名 + 坐标
+void CrossPanelPoll();
+void DrawCrossPanel();
+bool CrossPanelIsOpen();
+void CrossPanelOpen(bool on);
+bool CrossUiAteClick();
+bool CrossUiVisibleNow();
+bool CrossUiWantsMouse(int mx, int my);
+bool CrossUiGetRect(int& x0, int& y0, int& x1, int& y1);
+void CrossRegisterCmds(void* cvar);
+void CrossUnregisterCmds(void* cvar);
+void CrossDeleteCmds();
+void CrossLoadFromDisk();
+void CrossTextureReload();
 void DrawScenePanel();
 bool ScenePanelIsOpen();
 bool SceneUiAteClick();
@@ -326,7 +349,9 @@ void ScenePinSpriteForMap(const char* sceneName);   // 第百五十八轮: 14_Sp
 void ToggleChatVisible();
 // imagePath(v0.6.0): 非空时把这张图以 image_url 挂进本轮提问, 模型自己看图
 // (自动游玩单跳看图; 读不出图 / 服务端拒图时 P2dsNet 自动退回纯文本重发一次)
-void AskDeepSeek(const char* user, const char* imagePath = nullptr);
+// fromWatch(第百八十九轮): true = 这一问来自自动观察(不是玩家提问). 只有它会在窗口满
+// 时改发"整理笔记"请求 —— 玩家自己的提问永远优先, 不能被笔记轮吞掉
+void AskDeepSeek(const char* user, const char* imagePath = nullptr, bool fromWatch = false);
 void PollChatInput();          // 对话输入框交互(钩子节流块调用)
 void ClearChatContext();       // 清空上下文(浮层 + 历史轮次 + 开新会话文件)
 void StopChatNow();           // 立即停止模型输出(2026-08-24): 同 Clear 的硬停但不清历史/浮层/输入框
@@ -356,12 +381,32 @@ void UpdatePromptsFiles();     // 设置页按钮: 删旧运行时提示词/关�
 // 读运行时系统提示词, 缺失写内嵌版(UpdatePromptsFiles 用).
 // mode: -1=按当前 g_AutoPlay 选择(autoplay 模式用 autoplay 版, 2026-08-24),
 //       0=强制主版(system_prompt.txt), 1=强制 autoplay 版(system_prompt_autoplay.txt)
-void LoadSystemPrompt(char* out, size_t cap, int mode = -1);
+char* LoadSystemPrompt(int mode = -1);   // 返回 malloc 的整段提示词(调用方 free), 长度按内容定
 
 // 说话热键行(设置页, v0.5.0): 文本框宽度随文字实时收放 + 右侧 Clear 按钮.
 // 命中测试(ProcessInput)与绘制(DrawPopup)共用同一份几何, 两处永远一致.
 // (定义在 DeepSeek 对话浮层的 CharW/CharWRealF 之后 -- 那里才有文本度量工具)
-int  TextWidthFont(const char* text, int tall);
+// 按指定字体量宽(第两百一十七轮): 画中文时用的是 g_ChatFont, 量宽也必须用它.
+int  TextWidthFontEx(const char* text, int tall, HFont font);
+
+// 量一行"要画出来的字"的宽度(第两百一十七轮): DrawTextWith 会先 Tr() 再换字体,
+// 所以量宽也必须量 Tr 之后那一串、并且用它真正会被画出来的字体. 原来各处直接调
+// TextWidthFont()(固定 g_Font) —— 中文行量出来偏窄, 卡片/输入框末尾几个字被裁.
+// 引擎给不出宽度(字体没链接该字形)时退回 LangTextWidthApprox 的估宽.
+int MeasureUiText(const char* text, int tall) {
+    if (!text || !text[0]) return 0;
+    const int safeTall = (tall > 0) ? tall : 16;
+    const char* shown = text;
+    HFont font = g_Font;
+    if (g_Lang != P2DS_LANG_EN) {
+        shown = Tr(text);
+        font = UiFont();
+    }
+    int w = (font && g_Surface) ? TextWidthFontEx(shown, safeTall, font) : 0;
+    if (w <= 0) w = LangTextWidthApprox(shown, safeTall);
+    return w;
+}
+
 void VoiceKeyBoxLabel(char* out, size_t cap);
 void GetVoiceKeyRowGeometry(int px, char* label, size_t cap,
                             int& boxX0, int& boxX1, int& clrX0, int& clrX1);
@@ -385,6 +430,12 @@ void DrawRect(int x0, int y0, int x1, int y1, Color clr) {
 
 void DrawTextWith(HFont font, int x, int y, Color clr, const char* text) {
     if (!font) return;
+    // 第两百零九轮: 中文模式(默认)先把这一句过 Tr(), 再把"默认界面字体"整层换成浮层字体
+    // —— 中文字形只在浮层字体里有. 卡片本来就传 g_ChatFont, 条件不成立, 不受影响.
+    if (g_Lang != P2DS_LANG_EN) {
+        text = Tr(text);
+        if (font == g_Font && g_ChatFont) font = g_ChatFont;
+    }
     DrawSetTextFont(g_Surface, font);
     DrawSetTextColor(g_Surface, clr);
     DrawColoredText(g_Surface, font, x, y, clr.r, clr.g, clr.b, clr.a, "%s", text);
@@ -439,6 +490,13 @@ void InitContentDir() {
 
     CreateDirectoryA(g_ContentDir, nullptr);   // 已存在则忽略
     CreateDirectoryA(g_ConvDir, nullptr);
+    // 第百七十六轮(玩家 m04260「加一个我们自己创建的插件文件夹 并且权限最高」): 插件自己的素材目录 ——
+    // 玩家把 vmt/vtf 放这儿就行, 不用往 portal2 / portal2_dlc* 里塞. 查找顺序里它排第一(见 SpriteFindFile).
+    char matDir[MAX_PATH];
+    snprintf(matDir, sizeof(matDir), "%s\\materials", g_ContentDir);
+    CreateDirectoryA(matDir, nullptr);
+    snprintf(matDir, sizeof(matDir), "%s\\materials\\p2ds", g_ContentDir);
+    CreateDirectoryA(matDir, nullptr);
 }
 
 // ============================================================================

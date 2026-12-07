@@ -314,6 +314,7 @@ void CmdExit(const CCommand& args) {
     p2dsnet::CancelTestRequest();
     p2dsnet::CancelChatRequest();
     p2dsnet::CancelVisionRequest();
+    p2dsnet::CancelFetchRequest();   // 第两百零八轮: 抓取超时最长 25 s, 不取消的话这 3 s 等不到就该放行卸载了
     ConsoleMsg("P2DS: p2ds_exit: waiting for network threads...\n");
     if (!p2dsnet::WaitAllThreads(3000)) {
         // 线程未退出就卸载 = 必崩; 安全优先: 取消本次卸载, 提示稍后重试
@@ -897,13 +898,14 @@ void UpdatePromptsFiles() {
     // 马上重建, 不走后台分帧路径); 系统提示词下次聊天时 LoadSystemPrompt
     // 发现缺失会写回, 这里也直接写一份保持即时生效
     ReleaseLevelDescriptions(true);
-    char* sysBuf = static_cast<char*>(malloc(P2DS_SYS_PROMPT_MAX));   // 堆; v0.6.0: 64 KB -> 128 KB
-    if (sysBuf) {
-        LoadSystemPrompt(sysBuf, P2DS_SYS_PROMPT_MAX, 0);   // mode=0: 强制主版(不管当前是否 autoplay)
-        free(sysBuf);
-    }
+    char* sysBuf = LoadSystemPrompt(0);   // mode=0: 强制主版(不管当前是否 autoplay)
+    free(sysBuf);                          // 这里只要"缺失就写回"的副作用, 内容本身不用
     ReleaseAutoplayPrompt();   // autoplay 提示词: 强制覆盖刷新(2026-08-24)
     ReleaseRefDocs();          // 参考资料(关卡清单/指令手册/结构常识): 同上, 强制覆盖(2026-11-17)
+    // 第两百一十三轮: 已刷到本次构建的版本 —— 记下指纹, 欢迎卡片的"立即更新"提示随之消失
+    snprintf(g_SavedStamp, sizeof(g_SavedStamp), "%s", g_EmbedStamp);
+    g_PromptUpdateNeeded = false;
+    SaveSettings();
 
     g_SaveFeedbackUntil = GetTickCount64() + 3000;
     snprintf(g_SaveFeedbackText, sizeof(g_SaveFeedbackText),
@@ -928,43 +930,60 @@ void OpenDeepSeekPlatform() {
 }
 
 // 读取运行时系统提示词(autoplay 模式用 autoplay 版, 2026-08-24);
-// 不存在则写入内置默认并返回. mode: -1=按 g_AutoPlay, 0=强制主版, 1=强制 autoplay 版
-void LoadSystemPrompt(char* out, size_t cap, int mode) {
-    // 2026-08-24 修复: autoplay 模式必须加载 autoplay 提示词——此前始终加载
-    // 主提示词, autoplay 开关开启后模型仍用普通提示词, 导致模型不知道
-    // "自动游玩模式"身份与协议(用户实测: 问是否自动游玩模式答"否").
-    bool useAuto = (mode == 1) || (mode == -1 && g_AutoPlay);
+// 不存在则解压内嵌默认并写回文件. mode: -1=按 g_AutoPlay, 0=强制主版, 1=强制 autoplay 版.
+// 第两百一十三轮: 返回 malloc 出来的整段文本(调用方 free), 长度按内容定 ——
+// 不再有 128 KB 固定缓冲; 内嵌版是 MSZIP 压缩的, 解压后正好是原文.
+char* LoadSystemPrompt(int mode) {
+    const bool useAuto = (mode == 1) || (mode == -1 && g_AutoPlay);
     const char* fileName = useAuto ? "system_prompt_autoplay.txt" : "system_prompt.txt";
-    const char* embedded = useAuto ? kP2dsSystemPromptAutoplay : kP2dsSystemPrompt;
+    const P2dsBlob& embedded = useAuto ? kP2dsSystemPromptAutoplay : kP2dsSystemPrompt;
     char path[MAX_PATH];
     snprintf(path, sizeof(path), "%s\\%s", g_ContentDir, fileName);
+    // 玩家可编辑的运行时版本优先(能改就不用内嵌的)
     FILE* f = fopen(path, "rb");
     if (f) {
-        size_t n = fread(out, 1, cap - 1, f);
-        fclose(f);
-        out[n] = 0;
-        if (n >= cap - 1) {
-            // 2026-08-29: 提示词超出缓冲被截断, 截断点可能劈开 UTF-8 多字节字符
-            // ——非法字节随请求发回服务端 = HTTP 400(用户实测: autoplay 提示词
-            // 41256 字节超 32768 缓冲, 只有 autoplay 模式 400). 回退到最后一个
-            // 合法字符边界并警告(根治 = 调用方给足缓冲)
-            ConsoleMsg("P2DS: WARNING: system prompt truncated at %d bytes "
-                       "(buffer too small), fixed UTF-8 tail\n",
-                       static_cast<int>(cap - 1));
-            size_t cut = n;
-            while (cut > 0 && ((unsigned char)out[cut] & 0xC0) == 0x80) --cut;
-            if (cut > 0 && ((unsigned char)out[cut - 1] & 0x80) != 0) --cut;
-            out[cut] = 0;
+        fseek(f, 0, SEEK_END);
+        const long size = ftell(f);
+        fseek(f, 0, SEEK_SET);
+        if (size >= 0) {
+            const size_t kMaxPromptFile = 4 * 1024 * 1024;   // 手改坏了也别把内存吃光
+            const size_t want = (size_t)size > kMaxPromptFile ? kMaxPromptFile : (size_t)size;
+            char* out = static_cast<char*>(malloc(want + 1));
+            if (out) {
+                const size_t n = fread(out, 1, want, f);
+                fclose(f);
+                out[n] = 0;
+                if ((size_t)size > want) {
+                    ConsoleMsg("P2DS: WARNING: %s is %d bytes, only the first %d are used\\n",
+                               fileName, (int)size, (int)want);
+                    // 截断点可能劈开 UTF-8 多字节字符 —— 非法字节会让请求 HTTP 400
+                    size_t cut = n;
+                    while (cut > 0 && ((unsigned char)out[cut] & 0xC0) == 0x80) --cut;
+                    if (cut > 0 && ((unsigned char)out[cut - 1] & 0x80) != 0) --cut;
+                    out[cut] = 0;
+                }
+                return out;
+            }
+            fclose(f);
+        } else {
+            fclose(f);
         }
-        return;
     }
-    // 内置默认: 由 PreBuildEvent 调用 gen_prompt.ps1 在每次编译前从
-    // assets\prompt\system_prompt.txt 自动生成 P2dsPromptData.hpp 并编译进 DLL(勿手改),
-    // 写回文件是为了让用户可以就地修改运行时版本
-    snprintf(out, cap, "%s", embedded);
+    // 内置默认: 由 PreBuildEvent 调用 gen_prompt.ps1 生成(MSZIP 压缩); 写回文件是为了
+    // 让玩家可以就地修改运行时版本
+    char err[256];
+    char* out = p2dsblob::Decompress(embedded, err, sizeof(err));
+    if (!out) {
+        ConsoleMsg("P2DS: WARNING: embedded %s unavailable: %s\\n", fileName, err);
+        out = static_cast<char*>(malloc(1));
+        if (out) out[0] = 0;
+        return out;
+    }
     f = fopen(path, "wb");
     if (f) {
-        fwrite(embedded, 1, strlen(embedded), f);
+        fwrite(out, 1, strlen(out), f);
         fclose(f);
     }
+    return out;
 }
+

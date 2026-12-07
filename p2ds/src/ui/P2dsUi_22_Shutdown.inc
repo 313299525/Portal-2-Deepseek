@@ -28,6 +28,9 @@ void Shutdown() {
     p2dscrash::Note("workers joined, uninstalling hooks");
     UninstallMouseHook();
     UninstallInputBlock();
+    // 第两百一十八轮: 开发者手工探针(rvprobe)装的 vtable 槽位也要还原 ——
+    // 不还原, 引擎每帧调到的就是本 DLL 已经卸载掉的代码.
+    SpriteRestoreVmtProbe("unload");
     DestroyChatEdit();   // 原生输入框宿主(2026-08-23)
     g_TestState = 0;
     g_ChatState = 0;
@@ -55,7 +58,10 @@ void Shutdown() {
         if (g_CmdInputIsDown) UnregisterConCommand(g_pCVar, g_CmdInputIsDown);
         PathUnregisterCmds(g_pCVar);                // 第百三十二轮: 18 条 p2ds_path_* 一起注销
         SpriteUnregisterSubCmds(g_pCVar);          // 第九十七轮: 40 个 p2ds_sprite_* 一起注销
-        SceneUnregisterCmds(g_pCVar);              // 第百五十一轮: 12 条 p2ds_scene_* 一起注销
+        SceneUnregisterCmds(g_pCVar);
+    CrossUnregisterCmds(g_pCVar);
+    PotatoUnregisterCmds(g_pCVar);           // 第两百二十四轮: p2ds_potato
+    EntUnregisterCmds(g_pCVar);              // 第百七十八轮: p2ds_ent               // 第百六十四轮: 3 条 p2ds_crosshair* 一起注销              // 第百五十一轮: 12 条 p2ds_scene_* 一起注销
         if (g_CmdPrecache) UnregisterConCommand(g_pCVar, g_CmdPrecache);
         if (g_CmdWelcome) UnregisterConCommand(g_pCVar, g_CmdWelcome);
         if (g_CmdCrashNow) UnregisterConCommand(g_pCVar, g_CmdCrashNow);
@@ -81,7 +87,16 @@ void Shutdown() {
     delete g_CmdInputIsDown;
     PathDeleteCmds();
     SpriteDeleteSubCmds();                      // 第九十七轮: 释放命令表里的 40 个对象
-    SceneDeleteCmds();                          // 第百五十一轮: 释放命令表里的 12 个对象
+    SceneDeleteCmds();
+    CrossDeleteCmds();
+    EntDeleteCmds();                         // 第百七十八轮: p2ds_ent
+    PotatoDeleteCmds();                      // 第两百二十四轮: p2ds_potato
+    g_CrossOn = true;
+    g_CrossUiOpen = false;
+    g_CrossUiPosSet = false;
+    g_CrossTexReady = false;
+    g_CrossTexFailed = false;
+    g_CrossTexId = 0;                          // 第百五十一轮: 释放命令表里的 12 个对象
     delete g_CmdPrecache;
     delete g_CmdWelcome;
     delete g_CmdCrashNow;
@@ -153,6 +168,72 @@ void Shutdown() {
     g_VarUnlockPlayers = nullptr;
     g_UnlockPlayers = false;
     g_UnlockPlayersMode = 0;
+    // 第两百二十轮之八: 先把 load 的回调换回引擎自己的 —— 不换等于给引擎留了个指向已卸载
+    // DLL 的函数指针, 之后谁读档都跳到空地. 必须在 g_pCVar 清空之前做.
+    RemoveGelLoadGuard();
+    DestroyConVarObj(g_VarGelLoadGuard);
+    g_VarGelLoadGuard = nullptr;
+    g_GelLoadGuard = true;   // 卸载复位: 下次载入默认守门
+    // 第百八十六轮: 凝胶补丁同样先还原再销毁 cvar
+    p2dsgel::Shutdown();
+    DestroyConVarObj(g_VarGel);
+    g_VarGel = nullptr;
+    g_GelPaint = false;
+    // 第百九十轮: file_id 通道没有要还原的字节, 关掉即可(之后的请求一律内联 base64)
+    p2dsnet::SetFileIdUploadEnabled(false);
+    DestroyConVarObj(g_VarFileId);
+    g_VarFileId = nullptr;
+    DestroyConVarObj(g_VarUiHold);
+    g_VarUiHold = nullptr;
+    g_FileIdOn = true;   // 卸载复位: 下次载入默认开
+    // 第百九十四轮: 堆校验没有要还原的东西, 关掉 + 拆 cvar
+    p2dsheap::SetEnabled(false);
+    DestroyConVarObj(g_VarHeapCheck);
+    g_VarHeapCheck = nullptr;
+    // 第百九十九轮: 流式/思考窗口只是我们自己的状态, 没有要还原的字节, 关掉 + 拆 cvar
+    p2dsnet::SetStreamEnabled(false);
+    DestroyConVarObj(g_VarStream);
+    g_VarStream = nullptr;
+    DestroyConVarObj(g_VarThink);
+    g_VarThink = nullptr;
+    g_ThinkMode = 2;     // 卸载复位: 下次载入默认"一直显示"
+    g_StreamOn  = true;  // 卸载复位: 下次载入默认开
+    // 第两百一十八轮(玩家 m08439 退出崩溃的根因): p2ds_lang / p2ds_lang_audit 以前漏在这一串
+    // 之外 —— 引擎的 cvar 表里留着指向本 DLL 的 ConVar, p2ds_exit 之后再有人碰它们
+    // (退出时写 cfg、cvarlist)就是 use-after-free, 表现为"卸载看起来成功, 半秒后崩溃".
+    // 规矩: 21_Init 里 new 一个 cvar, 这里就必须销毁一个(数量对账见文件末尾).
+    DestroyConVarObj(g_VarLangAudit);
+    g_VarLangAudit = nullptr;
+    g_LangAudit = false;
+    DestroyConVarObj(g_VarLang);
+    g_VarLang = nullptr;
+    DestroyConVarObj(g_VarCrashPin);
+    g_VarCrashPin = nullptr;
+    g_CrashPin = false;
+    // 第两百零七轮: 回收线程由 p2dsnet::Shutdown 收尾(先让它收手再等它退出);
+    // 这里只把开关关掉、拆 cvar —— 之后任何一条都不再入队.
+    p2dsnet::SetScreenshotReclaimEnabled(false);
+    DestroyConVarObj(g_VarReclaim);
+    g_VarReclaim = nullptr;
+    g_ReclaimOn = true;   // 卸载复位: 下次载入默认开
+    // 第两百零一轮: 摔伤先把虚表槽还原(不还原就是给别的 DLL 留了个指向我们的指针),
+    // 回血只是引擎 cvar, 由 p2dsrules::Shutdown 把 wait_time 写回 1.0.
+    p2dsrules::Shutdown();
+    DestroyConVarObj(g_VarFallScale);
+    g_VarFallScale = nullptr;
+    DestroyConVarObj(g_VarFallSafe);
+    g_VarFallSafe = nullptr;
+    DestroyConVarObj(g_VarFallDamage);
+    g_VarFallDamage = nullptr;
+    DestroyConVarObj(g_VarRegenWait);
+    g_VarRegenWait = nullptr;
+    DestroyConVarObj(g_VarRegen);
+    g_VarRegen = nullptr;
+    g_RegenOn = true;       // 卸载复位: 下次载入按 cfg 覆盖
+    g_RegenWait = 1.0f;
+    g_FallDamageOn = false;
+    g_FallSafeSpeed = 580.0f;
+    g_FallScale = 0.2252f;
     DestroyConVarObj(g_VarPaintMode);
     g_VarPaintMode = nullptr;
     DestroyConVarObj(g_VarAutoPlay);
@@ -171,6 +252,7 @@ void Shutdown() {
     g_ExitDeadlineUs = 0;
     g_ExitViaCbuf = false;
     g_CbufAddText = nullptr;
+    p2dsagent::SetEngineCbufAddText(nullptr);   // 第两百二十轮之二: 缓冲通道随插件一起失效
     g_AutoPlay = false;
     g_AutoPlayLoop = false;
     g_AutoPlayPrevModel[0] = 0;
@@ -321,6 +403,14 @@ void Shutdown() {
     g_MenuPanel        = 0;
     s_GameWindow       = nullptr;
     s_WasLButtonDown   = false;
+
+    // 第两百一十八轮: cvar 对账. 差一个 = 引擎表里留了一个指向已卸载内存的指针,
+    // 这种账在"卸载看起来成功"之后才炸, 所以要在这里主动吼出来.
+    if (g_ConVarCreated != g_ConVarDestroyed) {
+        ConsoleMsg("P2DS: WARNING: cvar accounting mismatch - created %d, destroyed %d"
+                   " (the leftover stays in the engine's cvar table and points into this DLL)\n",
+                   g_ConVarCreated, g_ConVarDestroyed);
+    }
 
     // 第六十九轮: 卸下崩溃黑匣子(恢复系统/SAR 的过滤器), 已写出的转储文件保留
     p2dscrash::Note("plugin shutdown done");

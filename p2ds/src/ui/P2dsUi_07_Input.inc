@@ -84,6 +84,10 @@ void ProcessInput() {
     int vkeyX0 = 0, vkeyX1 = 0, vclrX0 = 0, vclrX1 = 0;
     GetVoiceKeyRowGeometry(px, nullptr, 0, vkeyX0, vkeyX1, vclrX0, vclrX1);
     int vkeyY0 = py + S(394.0f), vkeyY1 = py + S(418.0f);   // 第六十三轮: 下移 36 / 第六十五轮: 再下移 36
+    // 语言栏(第两百一十六轮, 玩家 m07810): 几何与 DrawPopup 共用 GetLangRowGeom —— 画在哪儿就点在哪儿
+    int langX[P2DS_LANG_COUNT] = {0}, langW[P2DS_LANG_COUNT] = {0};
+    int langY0 = 0, langY1 = 0;
+    GetLangRowGeom(px, py, langX, langW, langY0, langY1);
 
     bool onButton = false;
     {
@@ -92,7 +96,7 @@ void ProcessInput() {
         onButton = (dx * dx + dy * dy) <= (radius + S(4.0f)) * (radius + S(4.0f));
     }
 
-    if (focused && lbuttonDown && !s_WasLButtonDown && !PathUiAteClick() && !SceneUiAteClick()) {
+    if (focused && lbuttonDown && !s_WasLButtonDown && !PathUiAteClick() && !SceneUiAteClick() && !CrossUiAteClick()) {
         // 菜单栏只在设置弹窗打开时才画出来(见 08_Draw), 所以这三处都得先看 g_PopupOpen:
         // 否则收起之后还留着一片看不见的按钮/拖动区能点(玩家 m08229 要的就是收起来).
         if (g_PopupOpen && InRect(g_MouseX, g_MouseY, setX0, setY0, setX1, setY1)) {
@@ -103,6 +107,10 @@ void ProcessInput() {
             // 菜单栏只在弹窗开着时画得出来, 所以按这个按钮的结局永远是"面板看得见":
             // 没开就开(随即收起菜单栏), 已开但被弹窗挤下去了就把弹窗收掉叫它回来.
             if (!PathEditorIsOpen()) PathEditorOpen(true);   // 与 p2ds_path_ui 无参时同一条路
+            else g_PopupOpen = false;
+        } else if (g_PopupOpen && InRect(g_MouseX, g_MouseY, pthX0 - S(178.0f), pthY0, pthX0 - S(86.0f), pthY1)) {
+            // 准星面板入口(第百六十四轮): 贴在 Scene 左边(绘制几何见 08_Draw 的 Crosshair 按钮)
+            if (!CrossPanelIsOpen()) CrossPanelOpen(true);
             else g_PopupOpen = false;
         } else if (g_PopupOpen && InRect(g_MouseX, g_MouseY, pthX0 - S(80.0f), pthY0, pthX0 - S(6.0f), pthY1)) {
             // 情境面板入口(第百五十三轮): 与 Path Editor 并排, 只在菜单栏看得见时生效
@@ -214,7 +222,16 @@ void ProcessInput() {
                 SaveKeyAndSync();
                 g_FocusField = 0;
             } else {
-                g_FocusField = 0;
+                // 语言栏(第两百一十六轮): 逐个按钮判命中 —— 命中就换语言并落盘, 没命中才交还键盘焦点
+                bool langHit = false;
+                for (int k = 0; k < P2DS_LANG_COUNT; ++k) {
+                    if (g_MouseX < langX[k] || g_MouseX > langX[k] + langW[k]) continue;
+                    if (g_MouseY < langY0 || g_MouseY > langY1) continue;
+                    SetLangAndSave(k);
+                    langHit = true;
+                    break;
+                }
+                if (!langHit) g_FocusField = 0;
             }
         }
     }

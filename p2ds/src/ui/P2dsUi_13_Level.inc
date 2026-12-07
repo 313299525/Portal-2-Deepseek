@@ -22,7 +22,7 @@ bool FindLevelDescContent(const char* level, const char** outDesc) {
         size_t hl = strlen(have);
         if (hl > 4 && _stricmp(have + hl - 4, ".txt") == 0) have[hl - 4] = 0;
         if (_stricmp(have, want) == 0) {
-            *outDesc = kP2dsLevelFiles[i].content;
+            *outDesc = p2dsblob::Text(*kP2dsLevelFiles[i].blob);
             return true;
         }
     }
@@ -141,12 +141,27 @@ static void BuildObservationContext(char* out, size_t cap, float moved, bool mov
         snprintf(line, sizeof(line), "[朝向] pitch=%.0f yaw=%.0f\n", pitch, yaw);
         used = AppendStr(out, used, cap, line);
     }
+    // 第百九十七轮(玩家 m03591「能不能插件判断是否手持东西以信息发给AI 要不然会浪费太多时间
+    // 而且效率不高且有可能误判」): 手上有没有东西是**引擎同步过来的真值**
+    // (m_bIsHoldingSomething, 见 PlayerMeta.cpp 的 IsHoldingSomething), 不是拿准星/动作历史猜的.
+    // 有了这一行, 模型不用再"按一下 use 再转视角看拿没拿到", 也分得清"再按就是放下".
+    bool holding = false;
+    if (p2dmeta::IsHoldingSomething(&holding)) {
+        snprintf(line, sizeof(line), "[手上] %s\n",
+                 holding ? "正拿着一个物体(再按 use 是放下, 不是抓起)"
+                         : "空手(按 use 可以抓起准星下的物体)");
+        used = AppendStr(out, used, cap, line);
+    }
     if (movedKnown) {
         const char* act = g_AutoHudCmds[0] ? g_AutoHudCmds : "(none)";
-        const char* verdict = "走了";
-        if (moved > 200.0f) verdict = "被传送/瞬移";
-        else if (moved < 24.0f) verdict = "基本没动 = 被挡住/没走成";
-        snprintf(line, sizeof(line), "[上批] 动作 %s -> 位移 %.0f 单位(%s)\n",
+        // 第百九十五轮(玩家 m03494「autoplay判断瞬移还是移动不全面 有时候走的远了判断瞬移 要不删了」):
+        // 以前 moved > 200 就写「被传送/瞬移」—— 可一次 <<A:W 1200>> 在 320 u/s 下就是 384 单位,
+        // 走得远反而被写成瞬移, 模型据此认为"位置不可信", 会乱探路. 位移大小本身分不出
+        // 走 / 传送门 / 弹射垫 / 换关, 所以这里只报事实: 数字, 加低于卡住阈值时的判定.
+        // <24 也只写事实(「几乎没有位移」), 不替模型下"被挡住"的结论 ——
+        // 它可能只是想挪一小步; 真正的撞墙判定由 AppendBlockedHint 的 [撞墙提示] 负责.
+        const char* verdict = (moved < 24.0f) ? "  (几乎没有位移)" : "";
+        snprintf(line, sizeof(line), "[上批] 动作 %s -> 位移 %.0f 单位%s\n",
                  act, moved, verdict);
         used = AppendStr(out, used, cap, line);
     }
@@ -192,25 +207,25 @@ void DrawAsrBox() {
         const double sec = (now > g_AsrBoxRecStart)
                          ? static_cast<double>(now - g_AsrBoxRecStart) / 1000.0 : 0.0;
         const char* dot = ((now / 300) % 2) ? "[*]" : "[ ]";
-        snprintf(title, sizeof(title), "%s RECORDING  %.1fs / %ds   (release to recognize)",
+        snprintf(title, sizeof(title), Tr("%s RECORDING  %.1fs / %ds   (release to recognize)"),
                  dot, sec, g_AsrMaxSec);
-        snprintf(note, sizeof(note), "Speak clearly. On release the clip is uploaded and recognized.");
+        snprintf(note, sizeof(note), Tr("Speak clearly. On release the clip is uploaded and recognized."));
         bar = Color{255, 128, 128, 255};
     } else if (g_AsrBoxState == 2) {
         const double rec = (g_AsrBoxStopTick > g_AsrBoxRecStart)
                          ? static_cast<double>(g_AsrBoxStopTick - g_AsrBoxRecStart) / 1000.0 : 0.0;
-        snprintf(title, sizeof(title), "RECOGNIZING ...   (audio %.1fs)", rec);
-        snprintf(note, sizeof(note), "Uploading to /v1/tools/asr, usually 1-3 seconds.");
+        snprintf(title, sizeof(title), Tr("RECOGNIZING ...   (audio %.1fs)"), rec);
+        snprintf(note, sizeof(note), Tr("Uploading to /v1/tools/asr, usually 1-3 seconds."));
         bar = Color{150, 190, 255, 255};
     } else if (g_AsrBoxState == 3) {
-        snprintf(title, sizeof(title), "RECOGNIZED   audio %.1fs   |   %.0f ms",
+        snprintf(title, sizeof(title), Tr("RECOGNIZED   audio %.1fs   |   %.0f ms"),
                  static_cast<double>(g_AsrBoxAudioMs) / 1000.0,
                  static_cast<double>(g_AsrBoxLatencyMs));
         snprintf(note, sizeof(note), "%s", g_AsrBoxNote);
         maxBody = 4;                          // 正文最多 4 行, 更长就只显示前 4 行
         bar = Color{150, 240, 170, 255};
     } else {
-        snprintf(title, sizeof(title), "VOICE INPUT FAILED");
+        snprintf(title, sizeof(title), Tr("VOICE INPUT FAILED"));
         snprintf(note, sizeof(note), "%s", g_AsrBoxNote);
         bar = Color{255, 170, 120, 255};
     }
@@ -248,6 +263,9 @@ void DrawAsrBox() {
     DrawRect(x0, y0, x0 + S(4.0f), y0 + boxH, Color{bar.r, bar.g, bar.b, a8});
     DrawRect(x0, y0, x0 + boxW, y0 + S(2.0f), UiWithAlpha(g_Pal.accent, a8));
     DrawRect(x0, y0 + boxH - S(2.0f), x0 + boxW, y0 + boxH, UiWithAlpha(g_Pal.accent, a8));
+    // 第两百二十轮之四(玩家 m08886): 右边缘原来是空的, 面板看着像被截断 ——
+    // 补一条 2 像素竖线封口, 与上下两条同色同宽(聊天卡片也是这么封的).
+    DrawRect(x0 + boxW - S(2.0f), y0, x0 + boxW, y0 + boxH, UiWithAlpha(g_Pal.accent, a8));
 
     int y = y0 + pad;
     DrawTextWith(g_ChatFont, x0 + pad, y, Color{bar.r, bar.g, bar.b, a8}, title);

@@ -6,7 +6,7 @@
 
 **把 DeepSeek 大模型接进《传送门 2》——在游戏里对话、看图、读网页，甚至把它自己解谜。**
 
-[![Version](https://img.shields.io/badge/version-v0.8.0--beta-blue)](RELEASE_NOTES.md)
+[![Version](https://img.shields.io/badge/version-v1.0.0--archive-blue)](https://github.com/313299525/Portal-2-Deepseek/releases)
 [![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20Portal%202%20x86-lightgrey)]()
 [![License](https://img.shields.io/badge/license-MIT-green)](LICENSE)
 [![API](https://img.shields.io/badge/API-DeepSeek%20Platform-4B6BFB)](https://platform.deepseek.com)
@@ -191,10 +191,14 @@
 | `p2ds_screenshot [名字]` | 截图到 `p2ds_content\screenshots\` |
 | `p2ds_snap` | 截图并直接发给 AI（仅 Flash） |
 | `p2ds_color <0..359 / 颜色单词> [0..100]` | 直接改界面配色(与设置页两根滑条同一套值): 越界数字 / 认不出的词 / 不在 0..100 的浓淡**直接忽视**(不改也不夹), 色相小数四舍五入到整度; 颜色词 **75 个**(纯色环 24 个 + 浅色 skyblue lightblue babyblue lavender mint peach coral lemon cream + 深色 navy cobalt denim forest olive gold brown burgundy maroon charcoal + 无彩 gray grey silver white charcoal black + 只改浓淡 pale muted vivid deep dark), 词自带浓淡, 命令行给的浓淡优先; `default` 回默认蓝 + 浓淡 50; `p2ds_color tone 30` 只改浓淡; 无参数打印当前 hue/tone 与完整词表 |
-| `p2ds_sprite <子命令>`(另有二十多条等价的 `p2ds_sprite_*` 顶层命令, 输入 `p2ds_sprite_list` 全列) | 世界坐标精灵(立牌姿态, 会被墙、道具、实体挡住)。常用: `1`/`0`(与 `p2ds_sprite_on` / `_off` 等价, 状态写进 settings.cfg, 设置页也有开关) · `2`(屏幕 UI 模式: 不读相机、不做投影, 当 UI 图片画在所有面板上面, **主菜单里也看得见**; 左键拖着走是弹簧跟手, 甩快了会飞出去、撞屏幕边反弹、落地压一下, 轻点只弹一下; 命中区只认纹理的不透明部分, 所以它压在面板上时透明边下面的按钮照样能点; 坐标不落盘) · `say [秒] <文本>`(头顶气泡, 默认 6 秒 / 1..60, 无文本 = 关掉; 两种模式都能用, 不落盘) · `pin [场景名]`(把此刻坐标记成这张图的「进图摆一次」, 写进 `p2ds_content\scenes\<地图>.p2sc`) · `mat <路径>` · `height <单位>` · `fov <角度>` · `eye <单位>` · `stance <upright|camera>` · `occ <0|1>` / `occ glass <0|1>`(玻璃、水、栅栏这类透明面是否穿过, 默认穿过) / `occ surface`(诊断: 射线命中过哪些表面) · `follow <0..3>`(跟随: 关 / 正前方 / 同伴 / 看不见才追) · `horror <0|1>` 与 `horror_watson`(看不见就瞬移到你背后, 后者是福尔摩斯华生 bug 的复刻) · `zoom <0|1>`(跟随引擎缩放状态; 当前读不到引擎 fov, 见 docs/待办与搁置.md) · `status` / `diag` / `list`。第百二十五轮起调参命令全部删掉、数值固化在代码里: 每帧采样 · 16 条遮挡带 · 画面变化驱动且至少每 100 ms 重算 · 遮挡到实体(其他玩家不挡) · 跟随 200 单位 · 恐怖跟随 320 单位 / 0.7 s |
+| `p2ds_sprite <子命令>`(另有二十多条等价的 `p2ds_sprite_*` 顶层命令, 输入 `p2ds_sprite_list` 全列) | 世界坐标精灵(立牌姿态, 会被墙、道具、实体挡住)。常用: `1`/`0`(与 `p2ds_sprite_on` / `_off` 等价, 状态写进 settings.cfg, 设置页也有开关) · `2`(屏幕 UI 模式: 不读相机、不做投影, 当 UI 图片画在所有面板上面, **主菜单里也看得见**; 左键拖着走是弹簧跟手, 甩快了会飞出去、撞屏幕边反弹、落地压一下, 轻点只弹一下; 命中区只认纹理的不透明部分, 所以它压在面板上时透明边下面的按钮照样能点; 坐标不落盘) · `say [秒] <文本>`(头顶气泡, 默认 6 秒 / 1..60, 无文本 = 关掉; 两种模式都能用, 不落盘) · `pin [场景名]`(把此刻坐标记成这张图的「进图摆一次」, 写进 `p2ds_content\scenes\<地图>.p2sc`) · `mat <路径>` · `height <单位>` · `fov <角度>` · `eye <单位>` · `stance <upright|camera>` · `occ <0|1>` / `occ glass <0|1>`(玻璃、水、栅栏这类透明面是否穿过, 默认穿过) / `occ surface`(诊断: 射线命中过哪些表面) · `follow <0..3>`(跟随: 关 / 正前方 / 同伴 / 看不见才追) · `horror <0|1>` 与 `horror_watson`(看不见就瞬移到你背后, 后者是福尔摩斯华生 bug 的复刻) · `nearmin <0..512>`(**近距离限制**, 默认 24: 精灵表面离眼睛不足这个距离时, 只把"画在哪里"往后推, 真实坐标与跟随/路线都不动; 贴到脸上时视角一动它会扭曲, 这条就是治这个; `0` = 关) · `alpha <0..100>`(世界里的立牌不透明度, 默认 **80%**; 屏幕 UI 模式 `2` 固定不透明 —— 半透明时逐带贴图的接缝会露出分割线) · `fade <start> [end] [floor%]`(**越近越淡**, 默认 180 → 72 单位渐变, 最淡保留 30%; 用的是推过之后的绘制距离, 所以贴脸时停在最淡那一档而不是淡到看不见; 不带 `<start>` 只打印, `0` = 关) · `zoom <0|1>`(跟随引擎缩放状态; 当前读不到引擎 fov, 见 docs/待办与搁置.md) · `status` / `diag` / `list`。第百二十五轮把大部分调参命令删掉、数值固化在代码里(第百六十六轮按玩家要求加回 `alpha` / `fade` 两条): 每帧采样 · 24 条遮挡带 · 画面变化驱动且至少每 100 ms 重算 · 遮挡到实体(其他玩家不挡) · 跟随 200 单位 · 恐怖跟随 320 单位 / 0.7 s |
 | `p2ds_path_record [名字]` / `p2ds_path_play [名字]`(全部动作另有整条命令: `_record_start` / `_record_stop` / `_add` / `_del` / `_time` / `_save` / `_load` / `_files` / `_delete` / `_export` / `_use` / `_clear` / `_list` / `_stop` / `_mode` / `_speed`; 两段式 `p2ds_path <动词>` 同样有效 —— 引擎的 TAB 补全只认整条命令名) | 给世界精灵排一条路线(独立命令, 不挂在 `p2ds_sprite` 下面)。**日常只要两条**: `p2ds_path_record 名字` → 你自己走一遍 → **再敲一次同一条命令**就结束并自动存成那个名字(每 50 ms 采一次, 距上一点 <1 单位丢弃 = 站着不动不记点, 最多 512 点 = 25.6 秒; 实际落点在你显卡那一帧上, 60 fps 时是 50~66 ms 一档, 所以录出来的时间常见 0.06 / 0.07) · `p2ds_path_play 名字` 一步到位: 先读 `p2ds_content\paths\<名字>.p2dp`(找不到再找内置路线), 然后开始走。细调仍然全在: `add [x y z] [秒]` 手加一点(不填坐标 = 你脚下, 会向下打射线贴地) · `time <序号> <秒>` 改某一段的时长 · `save [名字]` / `load <名字>` / `files` / `delete <名字>` 管理 `p2ds_content\paths\<名字>.p2dp` —— **第百三十三轮起是二进制**(每点 9 字节: 3 个 1/4 单位 int16 相对坐标 + uint16 毫秒 + 1 字节标志, 文件头 22 字节, 512 点约 4.6 KB, 同样的 txt 约 15 KB; 老 `.txt` 仍然能读, 只是不再写) · `export [名字]` 把当前路线写成一个 C++ 数组(`.inc`), 贴进 `P2dsUi_14_Sprite.inc` 的 `g_BakedPaths[]` 重编译就成了**内置路线**, 之后 `use <名字>` 直接调, 不需要任何文件 · `list` / `del <序号>` / `clear` 管理 · `stop` 停下(留在原地, 点位保留) · `mode once|loop|ping-pong`(**默认 once**: 走到最后一点就停住留在那儿, 想循环得自己选) · `speed <单位每秒>` 只是兜底(默认 120, 8..400, 点上有时间就不看它)。**每个点存"到下一个点走多少秒"**: 录制时写进去的是你真实走这一段花的时间(所以走快的段就快, 走慢的段就慢, 站着不动那段不会被记成点), 缺省或无效时是 0.05 秒, 并沿用前一个点的值。走路径时**路径独占位置**(`play` 会把 follow / horror 关掉); **穿传送门录到的那一段是瞬移**: 判据是**段时长 = 0**(`p2ds_path time <序号> 0` 也能手标), 播放时先等一拍(0.05 s)再落点、不滑过去; 录制端负责决定哪一段是 0 —— 用上一段速度 + 允许的加速度(2500 u/s²)算出这一拍最多能走多远, xyz 三个轴分别比, 任何一个超了才写 0, 否则写真实时间, 录的是脚下地面所以跳/蹲不影响高度; 路线在内存里, 换图即清空(存过文件就能 `load` 回来); 卡片没有碰撞, 走进墙里会被遮挡挡掉一段 |
 | `p2ds_input_isdown [0\|1]` | **诊断命令, 不是修复的一部分**: 鼠标漏进引擎已经修在窗口消息层(见 `p2ds\src\ui\P2dsUi_12_ChatInput.inc` 的 `GameWndProc`, 吞按下/抬起/按住期间的 `WM_MOUSEMOVE`), 这条命令只用来验"这个 build 的 `IInputSystem` 虚表动过没有"。不带参数 = 报状态(`isbuttondown hook=%d blocked=%u`, 正常应一直是 `0 0`); `probe` = 只读报告 + 码位名字表(**不调用任何猜测的槽位**); `patch` = 打补丁再立刻还原(实测 66 项, 复制/还原没问题); `1` 默认拒绝安装, 只有 `1 force` 能覆盖 —— **force 实测会崩**: 装上后引擎第一次调用进程就没了, 2026-11-30 已封死 |
-| `p2ds_scene_*`(15 条: `_list` `_add` `_zone` `_when` `_do` `_set` `_on` `_off` `_del` `_test` `_save` `_load` `_panel` `_ui` `_pin`) | **情境系统(第百五十一/一百五十三轮)**: 一张地图最多 16 个「情境」, 每个 = 一组条件 → 一串动作。条件: `zone`(立方体进出) / `map` / `timer after|every <秒>` / `look <lo> <hi>` 或 `look sprite` / `speed above|below|still <值>`, 组合方式 `all` 或 `any`; 动作: `cmd <命令行>` / `sprite 1|0|tex <名字>` / `warp player|x y z`。**条件是电平**: 组合从假变真那一拍触发一次, 再受 `refire`(冷却毫秒, 默认 5000)与 `max`(次数)限流; 动作级 `delay=<秒>` 与 `fires=<次数>`。典型四步: `p2ds_scene_add 客厅` → 站一角 `p2ds_scene_zone 客厅 A` → 站对角 `p2ds_scene_zone 客厅 B` → `p2ds_scene_when 客厅 zone` → `p2ds_scene_do 客厅 cmd p2ds_path_play 路线`, 之后走出走进盒子精灵就自己走(`_test` 不看条件直接跑一遍)。一图一份 `p2ds_content\scenes\<地图>.p2sc`(进图自动读; **改动只进内存**, 只有 `_save` 写盘; 旧版 `.bin` 还读得到, 下次存盘自动迁移; 不跨版本兼容)。**面板**: `p2ds_scene_panel [0|1]`(别名 `p2ds_scene_ui`) 或菜单栏 `Scene` 按钮(只在主菜单/暂停可见) —— 左侧情境列表、右侧条件与动作、底部四排按钮(新建/删除/开关/试跑/存盘/读盘、记角点 A/B、加五种条件、加三种动作、关闭)与一行文本输入(只收 ASCII, 中文名请用命令行敲); 第一排末尾的 **Pin** 按钮 = `p2ds_scene_pin`(把精灵此刻坐标记进这张图, 立刻写盘)。求值只在服务器帧, 暂停整轮冻结; 精灵关着时 `sprite`/`warp` 跳过并记原因。`ai`/`hud`/`walkto` 三种动作还没接。**每张图记住精灵摆位**: `p2ds_scene_pin [名字]`(默认名 `sprite`, 与 `p2ds_sprite pin` 同一件事) 把精灵此刻的坐标压成一条 `when map` + `do warp … fires=1` 的情境并立刻写盘 —— 之后每次进这张图, 精灵自动回到那个位置一次(同一张图读档、从菜单再进来都算) |
+| `p2ds_scene_*`(16 条: `_list` `_add` `_zone` `_when` `_do` `_set` `_on` `_off` `_del` `_test` `_save` `_load` `_panel` `_ui` `_pin` `_zones`) | **情境系统(第百五十一/一百五十三轮)**: 一张地图最多 16 个「情境」, 每个 = 一组条件 → 一串动作。条件: `zone`(立方体进出) / `map` / `timer after|every <秒>` / `look <lo> <hi>` 或 `look sprite` / `speed above|below|still <值>`, 组合方式 `all` 或 `any`; 动作: `cmd <命令行>` / `sprite 1|0|tex <名字>` / `warp player|x y z`。**条件是电平**: 组合从假变真那一拍触发一次, 再受 `refire`(冷却毫秒, 默认 5000)与 `max`(次数)限流; 动作级 `delay=<秒>` 与 `fires=<次数>`。典型四步: `p2ds_scene_add 客厅` → 站一角 `p2ds_scene_zone 客厅 A` → 站对角 `p2ds_scene_zone 客厅 B` → `p2ds_scene_when 客厅 zone` → `p2ds_scene_do 客厅 cmd p2ds_path_play 路线`, 之后走出走进盒子精灵就自己走(`_test` 不看条件直接跑一遍)。一图一份 `p2ds_content\scenes\<地图>.p2sc`(进图自动读; **改动只进内存**, 只有 `_save` 写盘; 旧版 `.bin` 还读得到, 下次存盘自动迁移; 不跨版本兼容)。**面板**: `p2ds_scene_panel [0|1]`(别名 `p2ds_scene_ui`) 或菜单栏 `Scene` 按钮(只在主菜单/暂停可见) —— 左侧情境列表、右侧条件与动作、底部四排按钮(新建/删除/开关/试跑/存盘/读盘、记角点 A/B、加五种条件、加三种动作、关闭)与一行文本输入(只收 ASCII, 中文名请用命令行敲); 第一排末尾的 **Pin** 按钮 = `p2ds_scene_pin`(把精灵此刻坐标记进这张图, 立刻写盘)。求值只在服务器帧, 暂停整轮冻结; 精灵关着时 `sprite`/`warp` 跳过并记原因。`ai`/`hud`/`walkto` 三种动作还没接。**每张图记住精灵摆位**: `p2ds_scene_pin [名字]`(默认名 `sprite`, 与 `p2ds_sprite pin` 同一件事) 把精灵此刻的坐标压成一条 `when map` + `do warp … fires=1` 的情境并立刻写盘 —— 之后每次进这张图, 精灵自动回到那个位置一次(同一张图读档、从菜单再进来都算)。**看得见盒子**: `p2ds_scene_zones [0|1]` 在世界里画出每个区域盒子的 12 条边(进区青 / 出区橙 / 两者白; 关掉的情境淡一半), 两个角点各一个小十字, 名字后面带 `已触发/上限`; 站在盒子里时整块变亮; **默认关**(开发者工具), 只有敲 `p2ds_scene_zones 1` 才画, 情境面板打开也不再自动出现; 暂停菜单盖上来时只收名字、框留着 |
+| `p2ds_crosshair <子命令>` | **准星体系(第百六十四轮)**: 三种模式 —— `mode none`(**默认**, 插件一笔都不画, 引擎自己的准星原样留着)、`mode drawn`(自绘)、`mode texture`(用你自己的一张 `.vmt` 代替, 放在 `<游戏目录>\p2ds_content\materials\`(**插件自己的目录, 优先**)、或 `portal2_dlc3\materials\` / `portal2\materials\` 下(dlc1/2 也会找), 装之前会先在盘上确认存在。**装载由插件自己解码 vtf 上传**, 不经过引擎的材质搜索路径)。自绘: `style 0..3` 十字/点/十字+圆环/圆环, `len` / `gap` / `width` / `dot` / `alpha` / `outline` / `color 0..5`; 贴图: `tex <file.vmt>` + `texsize`(默认 64 像素; 选模式/换贴图会自动打开开关, 这两个值也存进 cfg); 另有 `on` / `off` / `reload` / `reset` / `save`。不带参打印当前全部参数。存档在 `p2ds_content\crosshair.cfg` |
+| `p2ds_ent label [0\|1]` | 客户端版 `ent_text`: 每 200 ms 挑一次准星指着的实体, 在它头顶贴两行(客户端类名 / 坐标 + 朝向角)。引擎自带的 `ent_text` 是服务端命令, 打的是 Flags/Effects/LOS 这些客户端收不到的字段, 所以这里只画客户端确实有的 |
+| `p2ds_ent [spec] [all]` | **实体数据探针(第百七十八轮, 只读)**: 把一个实体当前的样子打到控制台 —— 世界坐标、朝向角、`m_vecVelocity`、`m_fFlags`/`m_iEFlags`、`m_CollisionGroup`、`m_nSolidType`/`m_usSolidFlags`(只要这个 build 把 `m_Collision` 传给了客户端)、包围盒 `m_vecMins`/`m_vecMaxs`、`m_nModelIndex`、`m_iTeamNum`/`m_nSkin`/`m_iHealth`、`m_hOwnerEntity`/`m_hMoveParent`、`m_iName`。选法: 不带参 = 你自己 / `<下标>` / `near[:半径]` / `aim`(准星 120 px 内) / 类名子串(如 `floor_button`); `list [过滤]` = 这张图活着的类名; 加 `all` = 把整棵网络表逐字段列出(最多 300 行)。输出分成「本类自己声明的字段 / 碰撞 / flags」三段, 只在真有数据时出现, 缺的字段在末尾汇总一行 `not networked in this build: ...`, 不会崩; `overlay [spec]` = 只读探针, 打 `m_iOverlayID` 与引擎虚表候选槽位, `overlay clear [spec] <slot>` = 手工清掉引擎里那条绑定; `overlay guard [0|1]` = **自动修补(默认开)**: 钩住 `IClientNetworkable::Release`, 删 accessor 时自己先清绑定, 不用再手工敲 `clear`(第一版曾因复制的虚表少了 RTTI 那一格进图几秒就崩, 第二版连表头一起复制, 玩家 m05288 验过); 想退回旧行为敲 `p2ds_ent overlay guard 0`, 它会把还活着的实例虚表立刻还原 |
+| `p2ds_crosshair_panel [0\|1]` / `p2ds_crosshair_ui [0\|1]` | 打开准星编辑面板(主菜单/暂停可见): 10 行控件 + 2 倍预览, `Reset` / `Save` / `X` 关闭; 与路线编辑器、情境面板互斥 |
 | `p2ds_path_ui [0\|1]` / `p2ds_path_panel [0\|1]` | **开发者专用**(两个名字同一功能): 打开路线编辑器。左列是磁盘上的路线文件(选一个 → Load / Del), 右列是当前路线的点(选中 → Del pt / t ±0.05), 按钮 Rec / Play / Stop / Add(在你脚下加一点) / Clear / Mode / Export / Close, 标题栏右上角 **X** 关闭, **拖标题栏可以搬动面板**(位置记到本次运行结束, 默认居中), 底部是保存名字(点一下就能打字, 回车确认)。只在主菜单/暂停里出现, 但**重开暂停会自己回来**不需要重新敲命令; 我们自己打开设置弹窗时它会自动让位; 它只吃落在面板里的点击, **面板外的菜单栏/聊天/设置照常能点**; 所有动作都走和命令行同一份实现, 没有它也能用 `p2ds_path_*`; 菜单栏上 **Settings 左边多了一个 `Path Editor` 按钮**, 与这条命令同一个开关;**按下去菜单栏连同设置弹窗一起收起**(屏幕立刻换画面 —— 玩家 m08229 反馈不收起来就像按坏了), 关掉面板后菜单栏自己还回来 |
 | `p2ds_path_mark [n] [0\|1]` / `p2ds_path_go` | **路线停靠点(第百三十八轮)**: 精灵走到标了停靠的点就停下等指令(不交出位置控制权, 所以它停在原地而不是飘回你身边); `p2ds_path_mark` 不给参数 = 给刚记下的最后一点打「停靠」, `p2ds_path_mark <第几点从 0 数> [0\|1]` 精确改; `p2ds_path_go` 让停在停靠点的精灵继续走。停靠点写进路线文件, 编辑器里也能按 `Stop pt: ON\|off` 与 `Go` 按钮操作(停靠点行显示 `[stop]` 且标黄) |
 | `p2ds_precache <模型或材质名> [...]` | 让引擎当场预缓存一个模型/材质, 打印它返回的索引(`>=0` = 引擎接受了这个名字)以及调用前后的 `IsModelPrecached`(第七十九轮; 2026-11-29 从 `p2ds_precache_model` 改名) |
@@ -335,27 +339,19 @@ Portal-2-Deepseek/
 │  ├─ assets/               # 系统提示词、图标、关卡描述、scheme 参考
 │  ├─ gen_prompt.ps1        # 提示词 -> P2dsPromptData.hpp
 │  └─ gen_levels.ps1        # 关卡描述 -> P2dsLevelData.hpp
-├─ docs/                    # 开发文档
+├─ docs/deepseek-api/       # 用到的 DeepSeek 接口摘录与抓取脚本
 ├─ README.md                # 本文件
-├─ RELEASE_NOTES.md         # 发布说明（每版新增 / 修复 / 已知问题）
-├─ 项目总结.md               # 开发交接：架构、踩坑、决策与轮次记录
-├─ 版本更新指南.md           # 升版本号与发版流程
-└─ GIT-上传说明.md           # 上传到 GitHub 的步骤
+└─ LICENSE                  # MIT
 ```
 
 ## 文档索引
 
 | 文档 | 内容 |
 | --- | --- |
-| [RELEASE_NOTES.md](RELEASE_NOTES.md) | 每个版本的新增 / 修复 / 已知问题 / 命令速查 |
-| [项目总结.md](项目总结.md) | 交接文档：模块划分、协议、踩过的坑、每轮改动记录 |
-| [docs/历史变更记录.md](docs/历史变更记录.md) | 逐轮完整变更记录（现象 → 根因 → 修法 → 教训） |
-| [docs/渲染与绘制踩坑.md](docs/渲染与绘制踩坑.md) | Source 引擎 VGUI 自绘的坑与解法 |
-| [docs/对话历史与上下文.md](docs/对话历史与上下文.md) | 会话历史、上下文压缩与文件格式 |
-| [docs/v0.5.0-开发计划.md](docs/v0.5.0-开发计划.md) | v0.5.0 的功能清单与完成状态 |
-| [docs/deepseek-api/](docs/deepseek-api/) | 用到的 DeepSeek 接口摘录与实测结论 |
-| [版本更新指南.md](版本更新指南.md) | 怎么升版本号、写发布说明、打 tag |
-| [GIT-上传说明.md](GIT-上传说明.md) | 开发目录 → GitHub 仓库的同步步骤 |
+| [docs/deepseek-api/](docs/deepseek-api/) | 用到的 DeepSeek 接口摘录与实测结论（官方文档镜像不入库，用里面的脚本现场抓） |
+| [Releases](https://github.com/313299525/Portal-2-Deepseek/releases) | 每个版本的新增 / 修复 / 已知问题与下载 |
+
+开发过程的内部文档（交接记录、踩坑、逐轮变更历史）不在本仓库，随源码维护在作者本地。
 
 ## 隐私与安全
 
@@ -377,7 +373,9 @@ Portal-2-Deepseek/
 
 | 版本 | 日期 | 主要内容 |
 | --- | --- | --- |
-| **v0.8.0-beta**（当前） | 2026-12-01 | 情境系统：用「条件 → 动作」让精灵 / 命令 / AI 按位置·地图·时间·朝向自动触发 —— 15 条 `p2ds_scene_*` 命令 + 自带编辑器面板 + 每张图一份 `.p2sc` 存档（在每张图里 `p2ds_sprite pin` 记一次坐标，精灵就会自己在原地等着）。精灵新增**屏幕 UI 模式** `p2ds_sprite 2`（主菜单也看得见、左键可拖）+ 手感包（弹簧跟手 / 甩飞 / 落地压扁）+ 头顶说话气泡 `p2ds_sprite say` + 命中区只认不透明像素 + 换图不再自动贴脸。界面：欢迎卡片与控制台欢迎块、聊天卡片可拖 + 滚动条可拖 + 吞点击、scene 面板与路线编辑器统一版面。沙盒：shell 黑名单按词边界扩到 42 条、中文输出不再变问号、关机/睡眠/`quit` 普通模式先警告一拍再放行。 |
+| **v1.0.0-archive（最终存档版·未完成）（当前）** | 2026-12-07 | 开发暂停时的最后一份源码快照：土豆传送枪嘴部光（AI 说话时亮/闪，只做亮度，颜色与手感未定稿）、材质只读探针 `p2ds_potato_mat`、修复 `P2dsNet.hpp/.cpp` 双 BOM 编译事故；未完成与未验证清单见仓库根 `通知.txt`。汇总 v1.0.0-initial 之后的全部改动 |
+| **v1.0.0-initial**（初期体验版） | 2026-12-04 | 流式输出（正文逐字上屏 + 右上角独立思考窗口）；autoplay：静止 1 秒即回传、动作结束先等你一步、观察上下文加 `[手上]`、上下文按模式分档（普通 80 轮 / autoplay 48 轮）与更短的换关笔记、换关时上一关请求整体作废并强制压缩记忆；记忆：Files API `file_id` 挂图 + 模型自选 KEEP 重要截图 + 空间资源回收（用不上的截图连服务端副本一起删）；回血 / 摔落伤害做成插件变量；崩溃取证（堆体检默认开、报告写到 `crash\heap_last.txt`、`p2ds_heapcheck 2` 自检）；服务端安全层回答剥除；界面中文化第一批（autoplay 状态条 / 忙碌条 / 卡片按钮 / 输入框提示，`p2ds_lang` 默认 1 = 中文）。汇总第百五十九~两百零九轮 |
+| **v0.8.0-beta** | 2026-12-01 | 情境系统：用「条件 → 动作」让精灵 / 命令 / AI 按位置·地图·时间·朝向自动触发 —— 15 条 `p2ds_scene_*` 命令 + 自带编辑器面板 + 每张图一份 `.p2sc` 存档（在每张图里 `p2ds_sprite pin` 记一次坐标，精灵就会自己在原地等着）。精灵新增**屏幕 UI 模式** `p2ds_sprite 2`（主菜单也看得见、左键可拖）+ 手感包（弹簧跟手 / 甩飞 / 落地压扁）+ 头顶说话气泡 `p2ds_sprite say` + 命中区只认不透明像素 + 换图不再自动贴脸。界面：欢迎卡片与控制台欢迎块、聊天卡片可拖 + 滚动条可拖 + 吞点击、scene 面板与路线编辑器统一版面。沙盒：shell 黑名单按词边界扩到 42 条、中文输出不再变问号、关机/睡眠/`quit` 普通模式先警告一拍再放行。 |
 | v0.7.0-beta | 2026-11-16 | 工程结构：`P2dsUI.cpp`(11215 行) 拆成骨架 + 当时的 23 个片段(include 片段法, 逐字节等价)。汇总第六十~七十七轮: 崩溃黑匣子 v2 + 引擎命令改由服务器帧排队执行(第二次 map 必崩的根因) + 自动游玩第二三期 + 界面配色可换/浓淡可调 + 分辨率版面统一几何 + `p2ds_unlockplayers`(默认 0) + 世界精灵 `p2ds_sprite` |
 | v0.6.0-beta | 2026-11-14 | Autoplay 优化第一期：自动观察改单跳看图（截图直接当附图，每步 8~12 秒 → 3~5 秒）+ 自动游玩进度 HUD |
 | v0.5.0-beta | 2026-11-14 | 语音输入 ASR（按住说话 / 悬浮框 / 设置页绑键）+ 语音朗读 TTS + 关卡要点 + 回复提速 + 联网搜索改官方工具格式 + AI 读网页 `<<FETCH:>>` + 模型合并为 Flash / Pro (No Vision) + 回答更短更有格式纪律 |
@@ -396,7 +394,7 @@ Portal-2-Deepseek/
 - 必须保留署名：上游 <https://github.com/PC2005-cloud/dsh-pet>；原型「溟月」出自 B 站 @上善无形，DeepSeek 版（女仆鲸鱼娘）设计出自 B 站 @ZipZipPipe；
 - 改过的形象必须以同样的 CC BY-NC-SA 4.0 发布。
 
-完整条款、上游声明原文与我们这边的义务见 [docs/虚拟形象·授权与署名.md](docs/虚拟形象·授权与署名.md)。打包工具会在 `avatar\` 下自动生成 `CREDITS.txt`，随素材一起分发。
+完整条款与上游声明见 [dsh-pet 仓库](https://github.com/PC2005-cloud/dsh-pet)；我们这边的义务由打包工具写进 `avatar\` 下自动生成的 `CREDITS.txt`，随素材一起分发。
 
 《传送门 2》与 Source 引擎及其素材版权归 Valve 所有；本插件不包含任何游戏资源，只通过引擎公开接口工作。DeepSeek API 的使用同样受 [DeepSeek 服务条款](https://platform.deepseek.com) 约束。
 

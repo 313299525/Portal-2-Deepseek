@@ -68,6 +68,14 @@ bool Init(const char* contentDir);
 void SetConsoleExec(void* engineClient, FnConsoleExec execChecked,
                     FnConsoleExec execUnchecked);
 
+// 引擎原始命令缓冲写入(第两百二十轮之二, 玩家 m08742「控制台输出 map 未知指令」):
+//   Cbuf_AddText(slot, text, tickDelay), 与 p2ds_exit 卸载走同一条通道.
+//   ClientCmd(虚表 7)会过 FCVAR_CLIENTCMD_CAN_EXECUTE, map/changelevel 会被拒
+//   (实测原话: FCVAR_CLIENTCMD_CAN_EXECUTE prevented running command: map);
+//   这条通道只写文本, 由引擎帧循环在没有任何插件栈帧时执行.
+typedef void (__cdecl* FnEngineCbufAddText)(int slot, const char* text, int tickDelay);
+void SetEngineCbufAddText(FnEngineCbufAddText fn);
+
 // 截图实际文件名提供者(2026-08-23): P2dsUI 注入; DoExec 执行 p2ds_screenshot 后
 // 把真实文件名(重名自动 _1/_2)附加到命令结果里, 模型才能用对名字发 <<SEE:>>.
 typedef const char* (*FnScreenshotNameProvider)();

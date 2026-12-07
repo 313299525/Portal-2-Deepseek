@@ -258,6 +258,78 @@ bool ParseHeader(const unsigned char* buf, long size, int* w, int* h, unsigned i
 
 } // namespace
 
+// 第两百一十一轮: 文件版与内存版共用的解码部分. 不拥有 buf, 也不释放它.
+static bool DecodeBuffer(const unsigned char* buf, long size, unsigned char** outRgba,
+                         int* outW, int* outH, char* err, size_t errCap) {
+    if (err && errCap) err[0] = 0;
+    if (outRgba) *outRgba = nullptr;
+    if (!outRgba || !outW || !outH) return false;
+
+    int w = 0, h = 0, mips = 0, major = 0, minor = 0;
+    unsigned int fmt = 0, headerSize = 0, numRes = 0;
+    if (!ParseHeader(buf, size, &w, &h, &fmt, &mips, &major, &minor, &headerSize, &numRes,
+                     err, errCap)) {
+        return false;
+    }
+
+    const int mip0 = MipBytes(w, h, fmt);
+    if (mip0 <= 0) {
+        if (err && errCap) snprintf(err, errCap, "unsupported format %u (%s)", fmt, p2dsvtf::FormatName((int)fmt));
+        return false;
+    }
+
+    long off = -1;
+    // 1) 7.3+ 资源表: tag = '0' 且 flags = 0 的那一项就是最大 mip
+    if (numRes > 0 && headerSize + 8u <= (unsigned int)size) {
+        const unsigned int maxRes = 32;
+        unsigned int n = numRes;
+        if (n > maxRes) n = maxRes;
+        for (unsigned int i = 0; i < n; ++i) {
+            const long e = (long)headerSize + (long)i * 8;
+            if (e + 8 > size) break;
+            const unsigned char* p = buf + e;
+            if (p[0] == (unsigned char)'0' && p[1] == 0 && p[2] == 0 && p[3] == 0) {
+                const long cand = (long)Rd32(p + 4);
+                if (cand >= (long)headerSize && cand + mip0 <= size) off = cand;
+                break;
+            }
+        }
+    }
+    // 2) 兜底: 最大 mip 在文件末尾(VTFLib 就是这么写的)
+    if (off < 0) {
+        off = size - mip0;
+        if (off < (long)headerSize) {
+            if (err && errCap) snprintf(err, errCap, "mip0 offset out of range (size=%ld mip0=%d)", size, mip0);
+            return false;
+        }
+    }
+
+    unsigned char* rgba = (unsigned char*)malloc((size_t)w * (size_t)h * 4);
+    if (!rgba) {
+        if (err && errCap) snprintf(err, errCap, "out of memory (%dx%d)", w, h);
+        return false;
+    }
+
+    bool ok = false;
+    if (fmt == 13 || fmt == 14 || fmt == 15 || fmt == 20) {
+        DecodeDxt(buf + off, w, h, fmt, rgba);
+        ok = true;
+    } else {
+        ok = DecodeRaw(buf + off, w, h, fmt, rgba);
+    }
+
+    if (!ok) {
+        if (err && errCap) snprintf(err, errCap, "unsupported format %u (%s)", fmt, p2dsvtf::FormatName((int)fmt));
+        free(rgba);
+        return false;
+    }
+
+    *outRgba = rgba;
+    *outW = w;
+    *outH = h;
+    return true;
+}
+
 namespace p2dsvtf {
 
 const char* FormatName(int fmt) {
@@ -317,74 +389,21 @@ bool LoadMip0Rgba(const char* vtfPath, unsigned char** outRgba, int* outW, int* 
         return false;
     }
 
-    int w = 0, h = 0, mips = 0, major = 0, minor = 0;
-    unsigned int fmt = 0, headerSize = 0, numRes = 0;
-    if (!ParseHeader(buf, size, &w, &h, &fmt, &mips, &major, &minor, &headerSize, &numRes,
-                     err, errCap)) {
-        free(buf);
-        return false;
-    }
-
-    const int mip0 = MipBytes(w, h, fmt);
-    if (mip0 <= 0) {
-        if (err && errCap) snprintf(err, errCap, "unsupported format %u (%s)", fmt, FormatName((int)fmt));
-        free(buf);
-        return false;
-    }
-
-    long off = -1;
-    // 1) 7.3+ 资源表: tag = '0' 且 flags = 0 的那一项就是最大 mip
-    if (numRes > 0 && headerSize + 8u <= (unsigned int)size) {
-        const unsigned int maxRes = 32;
-        unsigned int n = numRes;
-        if (n > maxRes) n = maxRes;
-        for (unsigned int i = 0; i < n; ++i) {
-            const long e = (long)headerSize + (long)i * 8;
-            if (e + 8 > size) break;
-            const unsigned char* p = buf + e;
-            if (p[0] == (unsigned char)'0' && p[1] == 0 && p[2] == 0 && p[3] == 0) {
-                const long cand = (long)Rd32(p + 4);
-                if (cand >= (long)headerSize && cand + mip0 <= size) off = cand;
-                break;
-            }
-        }
-    }
-    // 2) 兜底: 最大 mip 在文件末尾(VTFLib 就是这么写的)
-    if (off < 0) {
-        off = size - mip0;
-        if (off < (long)headerSize) {
-            if (err && errCap) snprintf(err, errCap, "mip0 offset out of range (size=%ld mip0=%d)", size, mip0);
-            free(buf);
-            return false;
-        }
-    }
-
-    unsigned char* rgba = (unsigned char*)malloc((size_t)w * (size_t)h * 4);
-    if (!rgba) {
-        if (err && errCap) snprintf(err, errCap, "out of memory (%dx%d)", w, h);
-        free(buf);
-        return false;
-    }
-
-    bool ok = false;
-    if (fmt == 13 || fmt == 14 || fmt == 15 || fmt == 20) {
-        DecodeDxt(buf + off, w, h, fmt, rgba);
-        ok = true;
-    } else {
-        ok = DecodeRaw(buf + off, w, h, fmt, rgba);
-    }
+    const bool ok = DecodeBuffer(buf, size, outRgba, outW, outH, err, errCap);
     free(buf);
+    return ok;
+}
 
-    if (!ok) {
-        if (err && errCap) snprintf(err, errCap, "unsupported format %u (%s)", fmt, FormatName((int)fmt));
-        free(rgba);
+// 内存版: 整份 vtf 已经在手里(内嵌资源), 不需要文件路径.
+bool LoadMip0RgbaFromMemory(const unsigned char* vtfData, size_t vtfSize,
+                            unsigned char** outRgba, int* outW, int* outH,
+                            char* err, size_t errCap) {
+    if (!vtfData || vtfSize == 0) {
+        if (err && errCap) snprintf(err, errCap, "empty vtf data");
+        if (outRgba) *outRgba = nullptr;
         return false;
     }
-
-    *outRgba = rgba;
-    *outW = w;
-    *outH = h;
-    return true;
+    return DecodeBuffer(vtfData, (long)vtfSize, outRgba, outW, outH, err, errCap);
 }
 
 } // namespace p2dsvtf

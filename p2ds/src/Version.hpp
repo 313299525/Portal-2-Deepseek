@@ -47,21 +47,40 @@
 //     + 沙盒: shell 黑名单按词边界 42 条 + 中文输出 GBK->UTF-8 + 电源类与 quit 两拍警告
 //     + 语音: ASR 静音本地拦截并打电平日志 + 加载日志瘦到一行
 //     开始编辑时间: 2026-12-01 12:45
-//   - 之后按: 0.9.0 ... (功能迭代), 1.0.0 (正式发布)
+//   - 2026-12-04: 1.0.0-initial(初期体验版; 汇总第百五十九~两百零七轮)
+//     流式输出(正文逐字上屏 + 右上角独立思考窗口, 收尾停 1 s 淡出; 截图时两个框都不画) /
+//     autoplay: 观察提速(静止 1 秒即回传, 动作结束不再立刻截图) + 上下文按模式分档(普通 80 轮丢 32 /
+//     autoplay 48 轮丢 12, 换一套更短的笔记口径) + 观察上下文加 [手上] + 删掉[瞬移]误判 /
+//     跨关卡: 换关时在飞的上一关请求整体作废 + 强制把整个窗口压成一段换关笔记 /
+//     记忆: Files API file_id 挂图 + 模型自选 KEEP 重要截图 + 笔记折叠落盘 /
+//     空间资源回收: 一张图离开视野(丢批 / 整理轮覆盖 / KEEP 被挤掉 / 清空上下文)就删本地并 DELETE
+//     /files/:id 释放服务端副本(p2ds_reclaim) / 回血与摔落伤害做成插件变量(p2ds_regen / p2ds_fall*,
+//     落地速度直读引擎 m_Local.m_flFallVelocity) / 崩溃取证: 堆体检默认开 + crash\heap_last.txt +
+//     p2ds_heapcheck 2 自检 + 阶段字符串细化到"哪一步" / 服务端安全层回答(<ds_safety>)剥除并重发一次 /
+//     聊天浮层 64 条 + 滚动条 + 隐藏提示; 载入不再闪一下
+//     开始编辑时间: 2026-12-04 22:50
+//   - 2026-12-07: 1.0.0-archive(最终存档版·未完成; 开发暂停)
+//     暂停开发时的最后一份快照: 土豆嘴部光(亮度已生效, 颜色与手感未定稿) + 材质只读探针 p2ds_potato_mat
+//     (加固待重编验证) + 修复 P2dsNet.hpp/.cpp 双 BOM 造成的编译事故; 未完成/未验证清单见仓库根 通知.txt
+//     开始编辑时间: 2026-12-07 16:00
+//   - 之后按: 1.1.0 ... (功能迭代)
 // 开发者: 我是个昵称-hello
 // ============================================================================
 
-#define P2DS_VERSION_MAJOR 0
-#define P2DS_VERSION_MINOR 8
+#define P2DS_VERSION_MAJOR 1
+#define P2DS_VERSION_MINOR 0
 #define P2DS_VERSION_PATCH 0
-#define P2DS_BUILD_TAG     "beta"          // 预发布标签: "beta" / "" (正式版留空)
+#define P2DS_BUILD_TAG     "archive"       // 预发布标签: "beta" / "initial" / "archive" / "" (正式版留空)
 
-// 完整版本串, 例如 "v0.8.0-beta"
-#define P2DS_VERSION_STR   "v0.8.0-beta"
+// 完整版本串, 例如 "v1.0.0-initial"
+#define P2DS_VERSION_STR   "v1.0.0-archive"
 
 // 插件显示名(plugin_print 用; 纯英文: 引擎控制台/游戏字体不支持中文)
 #define P2DS_PLUGIN_NAME   "Portal2DeepSeek"
-#define P2DS_DISPLAY_NAME  "Portal2DeepSeek v0.8.0-beta"
+#define P2DS_DISPLAY_NAME  "Portal2DeepSeek v1.0.0-archive"
+
+// 本版中文名(只在文档/发布说明里用 —— 引擎控制台是 ASCII, 游戏内 UI 用引擎字体, 中文字形不可靠)
+#define P2DS_VERSION_NAME  "最终存档版(未完成)"
 
 // 开发者(中文名仅用于源码注释/系统提示词/文档; UI 与控制台一律英文)
 #define P2DS_DEV_NAME      "我是个昵称-hello"

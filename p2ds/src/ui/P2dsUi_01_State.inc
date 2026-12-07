@@ -158,11 +158,44 @@ bool g_UiDrawingEnabled = true;
 // 一笔都不画 —— 这一拍里开 StartDrawing/FinishDrawing 会把整个 VGUI 会话弄坏(实测).
 // 打点与判定见 P2dsUi_09_Hooks.inc 的 UiHoldDrawing / UiDrawingHeld.
 DWORD g_UiHoldUntil = 0;
+// 第百九十三轮(玩家 m02748「每次载入插件时 会看到插件界面闪一下消失 然后等3秒才正常显示」):
+// 插件每次换场景都会被卸掉再装回来, 而 Init 里那 1 秒是按"装完就算"来算的 —— 场景切换
+// (SetGameState 翻转)往往晚于它, 于是按住到期后会画出一两帧(玩家看到的"闪一下"), 紧接着
+// 场景切换又打 3 秒点, 界面再消失。现在重装那一次改成 g_UiHoldAwaitState: 一直按到
+// SetGameState 真的报出切换为止(上限 6 秒), 中间不再露一帧。
+bool  g_UiHoldAwaitState = false;
+DWORD g_UiHoldHardUntil = 0;      // 等场景切换时的上限(避免某个场景下永远画不出来)
+DWORD g_UiRebuildHoldMs  = 1500;   // 换关/换分辨率后按住多久不画(p2ds_ui_hold; 3000 是第百二十九轮定案值, 玩家 m02886 实测 1500 也正常, 默认取 1500)
+ConVar* g_VarUiHold = nullptr;    // 第百九十三轮: p2ds_ui_hold(不落盘)
 
 // ---- StartDrawing/FinishDrawing 运行时解析状态 ----
 FnStartDrawing  g_StartDrawing    = nullptr;
 FnFinishDrawing g_FinishDrawing   = nullptr;
 bool            g_BracketResolved = false;   // 已解析并验证可用
+// 玩家 m02988 "会遮挡准星": 精灵到底由哪条路画出屏幕的 —— 1=UIPANELS 之前, 2=INGAMEPANELS 之前(该在准星下面),
+// 3=UiFrameTick 末尾补画(压在 HUD 之上). 只用于定位, 不影响行为.
+int             g_SpriteDrawSrc = 0;
+ULONGLONG       g_SpriteDrawnAt = 0;
+// 准星体系(第百六十四轮, 玩家 m03126「单另开一个准星体系 可以自定义准星」+ m03216「还有一种贴图模式」)
+// 0 = drawn(自绘十字/点/圆环, 参数见下), 1 = texture(用一张贴图代替, 路径 g_CrossTexMat),
+// 2 = official(照搬官方: 同一张材质、同样居中、原生像素尺寸; 玩家 m03734 要的"不耽误不想要准星的人")
+int             g_CrossMode    = 2;
+bool            g_CrossOn      = true;
+int             g_CrossStyle   = 0;     // 0 cross, 1 dot, 2 cross+ring, 3 ring
+int             g_CrossLen     = 7;     // 臂长 / 圆环半径的基数
+int             g_CrossGap     = 3;     // 中心留白
+int             g_CrossWidth   = 1;     // 线半宽
+int             g_CrossDot     = 2;     // 中心点边长(0 = 不画)
+int             g_CrossAlpha   = 215;
+int             g_CrossOutline = 1;     // 1 = 白线下面垫 1 px 黑底
+int             g_CrossColor   = 0;     // 0 white .. 5 magenta
+int             g_CrossTexSize = 64;    // 贴图模式的边长(像素, S() 之后); 第百七十五轮 24 -> 64(玩家 m04242「太小了」)
+char            g_CrossTexMat[128] = "materials/crosshair.vmt";
+int             g_CrossTexId    = 0;
+int             g_CrossTexW     = 0;
+int             g_CrossTexH     = 0;
+bool            g_CrossTexReady = false;
+bool            g_CrossTexFailed = false;   // 上一次真画出屏幕的时刻(补画那条路据此判断"这一帧已经有人画过了")
 bool            g_BracketFailed   = false;   // 解析结果经 SEH 判定不可用: 不再重试
 int             g_BracketFaults   = 0;       // 括号抛异常的累计次数(到上限才永久关)
 long long       g_BracketRetryAtUs = 0;      // 抛过异常后的静默期截止(QPC 微秒)
@@ -318,6 +351,7 @@ bool g_AllowCmd = false;
 bool g_AutoWatchPending = false;   // 输出结束后观察中(1.5 秒静止 / 等 hold 结束)
 long long g_AutoWatchUs = 0;       // 观察开始时刻(QPC)
 char g_AutoWatchMeta[512] = {0};   // 观察起始本地玩家元数据(比较判断是否移动)
+bool g_AutoWatchWarned = false;    // 本轮观察已经提示过"一直静止不下来"(第百九十五轮, 防刷屏)
 bool g_NoAskAfterStop = false;     // 模型 <<C:p2ds_stop>> 已触发停止(2026-08-24+):
                                    // 本回复处理完不再追问/显示——否则 StopAutoPlay
                                    // 后 autoLoop=false 但工具轮次 >0, 仍会多追问
@@ -369,6 +403,58 @@ ConVar*                   g_VarThinking        = nullptr;
 ConVar*                   g_VarSearch          = nullptr;
 ConVar*                   g_VarFrames          = nullptr;   // p2ds_frames: 每轮额外重挂最近 N 轮截图(v0.6.0)
 ConVar*                   g_VarUnlockPlayers   = nullptr;   // p2ds_unlockplayers: 开发者指令(第七十二轮; 第百一十五轮起 0/1, 默认 0, 不持久化)
+ConVar*                   g_VarGel             = nullptr;   // p2ds_gel: 让没有 paintinmap 的地图也能喷凝胶(第百八十六轮, 默认 0, 不持久化)
+// 第两百二十轮之八(玩家 m09168「那还是做一下防崩溃设计 或者拦截等」): 读档守门 —— 把引擎
+// load 命令的回调换成我们的包装, 读档前先把凝胶补丁逐字节还原, 于是这次 map 加载按
+// "没声明 paintinmap"注册, 不走颜料复原那条会申请 2 GiB 的路径(§2.105 的 OUT OF MEMORY).
+bool                      g_GelLoadGuard       = true;      // p2ds_gel_loadguard 的归一化值(默认开)
+ConVar*                   g_VarGelLoadGuard    = nullptr;   // p2ds_gel_loadguard: 读档守门(默认 1, 不持久化)
+ConVar*                   g_VarFileId          = nullptr;   // p2ds_fileid: 截图先传 Files API 换 file_id, 之后每轮只传 id(第百九十轮, 默认 1, 不持久化)
+ConVar*                   g_VarHeapCheck       = nullptr;   // p2ds_heapcheck: 阶段边界上 HeapValidate 翻堆, 定位堆破坏(第百九十四轮; 第两百零二轮起 **默认 1**, 不持久化)
+ConVar*                   g_VarStream          = nullptr;   // p2ds_stream: 流式输出(第百九十九轮, 默认 1, 不持久化)
+ConVar*                   g_VarThink           = nullptr;   // p2ds_thinkwin: 思考窗口 0=关 / 1=只在暂停菜单 / 2=一直显示(默认 2, 不持久化)
+ConVar*                   g_VarLang            = nullptr;   // p2ds_lang: 界面语言 0=English / 1=中文(默认) / 2=日本語 / 3=Русский(后两个预留; 第两百零九/两百一十五轮, 持久化)
+// 界面语言编号(第两百一十五轮, 玩家 m07753「我还想加入日语和俄罗斯语等 留个位置」):
+// 就是 P2dsLangRow::text 的下标. 2 / 3 是预留槽位 —— 词表填好再把 02b_Lang.inc 里
+// kP2dsLangReady 对应项置 true 就能选, 别的代码不用动.
+#define P2DS_LANG_EN    0
+#define P2DS_LANG_ZH    1
+#define P2DS_LANG_JA    2
+#define P2DS_LANG_RU    3
+#define P2DS_LANG_COUNT 4
+int                       g_Lang               = P2DS_LANG_ZH;   // p2ds_lang 的归一化值(绘制处每帧读, 切换立刻生效)
+// 第两百一十七轮: p2ds_lang_audit —— 开着时把"屏幕上出现但没有译文"的整句打一行控制台
+// (只打前 64 条, 按指针去重). 默认关: 绘制每帧调用几十次, 常开会一直刷. 不进 settings.cfg.
+bool                      g_LangAudit          = false;
+ConVar*                   g_VarLangAudit       = nullptr;
+// 第两百一十八轮(玩家 m08439「退出p2ds时游戏崩溃」): 退出期诊断 —— 把本 DLL 钉在进程里,
+// 卸载时不再收回崩溃黑匣子. 只有它能抓到"插件卸载之后"的崩溃(那时 handler 代码本来会随 DLL 一起消失).
+// 默认关; 开了这次测试必须重开游戏(钉住 = 不能热重载), 不写 settings.cfg.
+bool                      g_CrashPin           = false;
+ConVar*                   g_VarCrashPin        = nullptr;
+// 第两百一十八轮: cvar 记账 —— 造一个就必须销毁一个. 漏掉的会留在引擎的 cvar 表里,
+// 指向本 DLL 的 ConVar; p2ds_exit 之后任何人碰它(写 cfg / cvarlist)都是 use-after-free.
+int                       g_ConVarCreated      = 0;
+int                       g_ConVarDestroyed    = 0;
+int                       g_ThinkMode          = 2;         // p2ds_thinkwin 的归一化值(绘制处每帧读)
+bool                      g_StreamOn           = true;       // p2ds_stream 的归一化值
+// 第两百零七轮(玩家 m06075「空间资源回收」): 一张图离开视野(窗口丢批 / 重要截图被挤掉或修剪 /
+// 上下文清空)时, 删本地 jpg, 并用 DELETE /files/:id 把服务端那份也释放掉.
+ConVar*                   g_VarReclaim         = nullptr;   // p2ds_reclaim: 空间资源回收开关(默认 1, 不持久化)
+bool                      g_ReclaimOn          = true;      // p2ds_reclaim 的归一化值
+// 第两百零一轮(玩家 m04534 "摔落伤害和回血机制 可以做成我们插件的变量来改吗"):
+// 回血只写引擎自己的 sv_regeneration_wait_time / sv_regeneration_force_on(后者带 change 回调,
+// 回调把全局实体 player_regenerates_health 设成 ON/OFF); 摔伤换规则虚表第 62 槽. 两条都在 P2dsRules.cpp.
+ConVar*                   g_VarRegen           = nullptr;   // p2ds_regen: 受伤后自动回血(默认 1 = 引擎原样, 持久化)
+ConVar*                   g_VarRegenWait       = nullptr;   // p2ds_regen_wait: 受伤后多少秒开始回血(默认 1.0)
+ConVar*                   g_VarFallDamage      = nullptr;   // p2ds_falldamage: 摔落伤害(默认 0 = Portal 原样摔不死, 持久化)
+ConVar*                   g_VarFallSafe        = nullptr;   // p2ds_fall_safe: 安全落地速度 u/s(引擎 580)
+ConVar*                   g_VarFallScale       = nullptr;   // p2ds_fall_scale: 超出安全速度每 1 u/s 的伤害(引擎 0.2252)
+bool                      g_RegenOn            = true;      // p2ds_regen 的归一化值
+float                     g_RegenWait          = 1.0f;      // p2ds_regen_wait 的归一化值
+bool                      g_FallDamageOn       = false;     // p2ds_falldamage 的归一化值
+float                     g_FallSafeSpeed      = 580.0f;    // p2ds_fall_safe
+float                     g_FallScale          = 0.2252f;   // p2ds_fall_scale
 ConVar*                   g_VarPaintMode       = nullptr;   // 绘制路径逃生阀(诊断用, 不持久化)
 ConVar*                   g_VarAutoPlay        = nullptr;   // p2ds_autoplay: 一键自动游玩开关(2026-08-24, 持久化)
 ConVar*                   g_VarDevMode         = nullptr;   // p2ds_devmode: 开发者手动回合制开关(2026-08-29, 运行时不持久化)
@@ -402,7 +488,7 @@ char g_CurLevelName[96] = {0};   // 当前地图名(对话元数据用; 主菜�
 // 2026-11-14 用户反馈: 进关时顶部那张卡片装不下整段流程(一行就远超卡片宽度),
 // 屏幕上只剩噪声 —— 整块取消, 屏幕上不再出现任何关卡文字; 本关要点仍在"第一次
 // 提问"时附给 AI(L2), 控制台也打一份供翻看.
-bool      g_LevelBrief = true;        // p2ds_levelbrief: 本关第一次提问自动附带要点
+bool      g_LevelBrief = true;        // p2ds_levelbrief: 首问自动附带要点(普通模式; 自动游玩不附, 卡着自己 <<RL:>> 读)
 char      g_LevelLogLevel[96] = {0};  // 已把要点回声到控制台的地图名(每关一次)
 char      g_LevelBriefLevel[96] = {0};// 已附带过要点的地图名(同一关只附带一次)
 // 第八十六轮: 附带那一刻的 p2dshist::TurnsDropped() 快照(-1 = 还没附过). 快照一变
@@ -578,7 +664,30 @@ char      g_WelcomeSeen[40] = {0};        // 已经看过的版本串("v0.7.0-be
 bool      g_WelcomeShow     = false;      // 当前是否正在画
 bool      g_WelcomePending  = false;      // 版本对不上, 等 surface 就绪再亮(Init 那一刻 surface 往往还是空的)
 ULONGLONG g_WelcomeShowAt   = 0;          // 亮起来的时刻(前 600 ms 不吃按键, 免得刚打完载入命令就被自己的按键关掉)
-ULONGLONG g_WelcomeHideAt   = 0;          // 自动消失时刻(任意键/鼠标键也会立刻关)
+ULONGLONG g_WelcomeHideAt   = 0;          // 停留到这一刻, 之后 P2DS_WELCOME_FADE_MS 淡出
+// 第两百一十六轮(玩家 m07810 / m07829): 卡片停留 5 秒, 再用 1 秒淡出; 点别处不再关掉它,
+// 也不许它底下的游戏按钮被点到. 矩形由 DrawWelcome 每帧写, 输入侧只读.
+#define P2DS_WELCOME_SHOW_MS 5000ULL
+#define P2DS_WELCOME_FADE_MS 1000ULL
+int       g_WelcomeCardX0 = 0, g_WelcomeCardY0 = 0;   // 卡片矩形(吞点击用; 淡出期间仍然有效)
+int       g_WelcomeCardX1 = 0, g_WelcomeCardY1 = 0;
+int       g_WelcomeCloseX0 = 0, g_WelcomeCloseY0 = 0;  // 卡片右上角 X(玩家 m07995 要的关闭入口)
+int       g_WelcomeCloseX1 = 0, g_WelcomeCloseY1 = 0;
+bool      g_WelcomeCloseRequested = false;   // 玩家点了 X: 等下一帧真正收起(这一下点击仍要被吃掉)
+
+// ---- 内嵌提示词版本戳(第两百一十三轮, 玩家 m07408 "发现版本不一样时给个立即更新按钮") ----
+// 生成器给内嵌文本算指纹(名字+内容), 运行期拼成 "prompt+levels"; 与 settings.cfg 里记的
+// "上次释放过的指纹"不一致, 说明这一版插件带了新提示词 —— 欢迎卡片上给一个立即更新按钮.
+char      g_EmbedStamp[48]     = {0};     // 本次构建的指纹
+char      g_SavedStamp[48]     = {0};     // 上次释放过的指纹(存 settings.cfg)
+bool      g_PromptUpdateNeeded = false;   // 不一致: 欢迎卡片上画"立即更新"
+int       g_PromptBtnX0 = 0, g_PromptBtnY0 = 0, g_PromptBtnX1 = 0, g_PromptBtnY1 = 0;
+
+// ---- 欢迎卡片上的语言栏(第两百一十四轮, 玩家 m07684 "欢迎界面加一个语言栏选项 可以自己选语言") ----
+// 每门语言一个按钮(下标 = P2DS_LANG_*); 命中判定见 WelcomeLangClicked, 结果是写 p2ds_lang 并落盘.
+int       g_LangBtnX0[P2DS_LANG_COUNT] = {0};
+int       g_LangBtnX1[P2DS_LANG_COUNT] = {0};
+int       g_LangBtnY0 = 0, g_LangBtnY1 = 0;
 
 // ---- 语音输入悬浮框(v0.5.0, 2026-11-14 用户要求"单另弄个悬浮框") ----
 // 与聊天浮层完全独立的一块小面板(屏幕底部居中, 游玩中也显示): 录音中滚秒数,
@@ -619,18 +728,48 @@ int  g_ChatState   = 0;          // 0=空闲 1=请求中 2=成功 3=失败
 int  g_ToolRoundsLeft = 0;
 bool g_InToolLoop     = false;
 
+// 笔记本轮(第百八十九轮, 2026-12-03): true = 正在跑的这一次请求是"整理笔记", 它的回复
+// 不进对话历史、不执行动作, 由 PollChat 交给 p2dshist::CompleteTurnAsNotes
+bool g_NotesRound     = false;
+// 手动路径的笔记保护(玩家 m01579「普通对话也要笔记保护」): 玩家手打提问时窗口已满,
+// 先把最旧一批压成笔记(浮层有反馈), 压完再回答这句话 —— 不再靠 AddTurnToMemory 静默丢.
+bool g_NotesForce     = false;              // 下一轮强制走"整理笔记"(只生效一次)
+bool g_NotesDeferred  = false;              // 已暂存一句手打提问, 整理完后补发
+bool g_NotesBypass    = false;              // 放行一次: 整理没成时直接答, 别再整理
+char g_NotesDeferredAsk[16384] = {0};       // 暂存的手打提问(超长则放弃保护, 走老路)
+char g_NotesDeferredImage[MAX_PATH] = {0};  // 那一轮原本要挂的截图
+
+// 第两百零六轮(玩家 m05907「如果切换关卡时 上个AI的话要强制停止」): 换关时上一关的
+// 请求必须整体作废 —— 不然它算完动作照旧执行, 人已经在新关卡, 一起步位置就歪了.
+// g_LevelSwitchPending: SceneOnLevelInit() 置位(引擎调用栈里), 下一次 PollChat 消费;
+//   LevelInit 当场不动对话状态, 那里还是引擎自己的堆/栈现场.
+// g_NotesLevelChange: 这一次整理轮是"换关压缩" —— 提示词换跨关口径, 覆盖整个窗口.
+// g_NotesCovered: 这一轮整理真正盖住了多少轮(0 = 用 WindowLimit/DropBatch 的常规值).
+bool g_LevelSwitchPending = false;
+bool g_NotesLevelChange   = false;
+int  g_NotesCovered       = 0;
+// 第两百零八轮: 这一次 PollChat 是从绘制钩子进来的(见 P2dsUi_09_Hooks.inc).
+// 含 <<CMD:>> 的回复不在那条栈上处理 —— shell 命令是同步等待, 会把整机卡住.
+bool g_PollInPaint        = false;
+
 // ---- 多帧历史(v0.6.0, 2026-11-14 用户要求"多看几帧, 钱要花在刀刃上") ----
 // 以前每轮只挂**当前**一张截图, 模型每次都是"第一次看见画面"——它看不见上一轮自己
 // 撞的是哪面墙、刚才是从哪个方向转过来的. 现在把最近 N 轮的截图一起重挂上去
 // (历史里存了每轮的图片路径, 见 ChatHistory Turn.image), 模型才有连续的视觉记忆.
 // 0 = 旧行为(只挂当前帧); 上限 8: 每张图 ≤1024 token, 8+1 张约 9k token/轮.
-#define P2DS_FRAMES_DEFAULT 4
-#define P2DS_FRAMES_LIMIT   8
+// 第百九十二轮(玩家 m02160): 截图改走 file_id 后上传不再是瓶颈, 默认把窗口里**所有**轮次的
+// 截图都重挂(64 轮 = 最多 64 张), 模型才有完整视觉记忆. 每张约 1k token, 64 张约 65k,
+// 想要省 token 就自己调小: p2ds_frames 8 / 4 / 0(0 = 只挂当前这一张).
+// 第百九十五轮(玩家 m03443 把窗口抬到 80): 跟着抬到 80, 保持"整窗全挂"这个语义 —— 否则最旧的
+// 16 轮会悄悄丢图, 而那正是笔记轮刚压成文字、最容易需要画面佐证的一段. 80 张约 82k token.
+#define P2DS_FRAMES_DEFAULT 80
+#define P2DS_FRAMES_LIMIT   80
 
 // 系统提示词缓冲上限(v0.6.0, 2026-11-14): 原来的三处调用都用 65536, 而 autoplay 版
 // 提示词已经长到 64525 字节(只剩 1 KB 余量) —— 再往里加几行就会静默截断并劈开 UTF-8,
 // 表现是 HTTP 400 invalid unicode code point. 三处调用点统一用这个上限(堆分配).
-#define P2DS_SYS_PROMPT_MAX (128 * 1024)
+// 第两百一十三轮: P2DS_SYS_PROMPT_MAX 已删除 —— 提示词缓冲改由 LoadSystemPrompt
+// 按内容长度 malloc(内嵌版是 MSZIP 压缩的, 解压后正好是原文; 玩家手改的文件读多少算多少).
 
 // 关卡描述上限(v0.6.0, 2026-11-14): 原来是 8 KB(FileAgent 的 kMaxFileSize 同一档).
 // 玩家要自己在描述里写清"每个房间在哪、目标是什么"(第一关已经从 5847 涨到 8007 字节),
@@ -644,12 +783,16 @@ bool g_InToolLoop     = false;
 // 为什么要随问题一起附: 模型以前要靠 <<R:structures.txt>> 单独跑一轮才能拿到实物外观/行为,
 // 拿不到就猜(方块/按钮认错的老问题). 现在每次附关卡描述时一并附上, 正文只得到一分真相.
 #define P2DS_STRUCT_MAX_ATTACH (8 * 1024)
+// 工具结果缓冲上限(第百九十一轮, 玩家 m01998「模型读取的任何文件必须完完整整」):
+// 32 KB -> 与单轮 user 同尺寸(ChatHistory.hpp 的 P2DS_TURN_USER_MAX), 因为 <<R:>> 现在
+// 128 KB 以内一次整份给出; 缓冲比它小就等于在 UI 这一层先截断, 模型根本看不到后半.  
+#define P2DS_TOOL_RESULT_CAP P2DS_TURN_USER_MAX
 
 // ---- 识图(<<SEE:>>, 2026-08-23): 图片→视觉模型是异步网络请求, 工具循环先挂起 ----
 #define P2DS_SEE_PROMPT "请用中文简要描述这张《传送门 2》游戏截图, **只关注游戏场景本身**: 房间布局、地面/墙面/天花板、门/按钮/方块/传送门/激光/机关、角色位置、前方可行路径与目标。**忽略所有 UI 噪音**: 屏幕角落的调试文字/HUD/性能数据(fps/net_graph/ping)/按键提示/控制台日志/截图文件名等一律不要描述也不要分析。看不清就直说, 不要编造。"
 bool  g_WaitingVision = false;            // 视觉请求进行中, 工具循环挂起
 char  g_WaitingSeeName[80] = {0};         // 图片显示名(去扩展名)
-char  g_WaitingToolResult[32768] = {0};   // 与 SEE 同轮的其他命令结果, 描述回来后一并入史
+char  g_WaitingToolResult[P2DS_TOOL_RESULT_CAP] = {0};   // 与 SEE 同轮的其他命令结果, 描述回来后一并入史
 char  g_WaitingOrigReply[8192] = {0};     // 原命令回复(轮次上限兜底显示用; 2026-11-14 v0.5.0: 2048 -> 8192)
 
 // ---- 网页抓取(<<FETCH:url>>, 2026-11-14, v0.5.0) ----
@@ -660,9 +803,11 @@ char  g_WaitingOrigReply[8192] = {0};     // 原命令回复(轮次上限兜底�
 bool  g_WaitingFetch = false;             // 抓取请求进行中, 工具循环挂起
 char  g_WaitingFetchUrl[1024] = {0};      // 正在抓的网址(结果标题行用)
 bool  g_FetchEnabled = true;              // p2ds_fetch: 允许 AI 用 <<FETCH:url>>(默认开)
-int   g_Frames = P2DS_FRAMES_DEFAULT;      // p2ds_frames: 每轮额外重挂最近 N 轮截图(0..8, v0.6.0)
+int   g_Frames = P2DS_FRAMES_DEFAULT;      // p2ds_frames: 每轮额外重挂最近 N 轮截图(0..80, 默认整窗; file_id 起不再重复上传)
 bool  g_UnlockPlayers = false;             // p2ds_unlockplayers: 开发者指令(第七十二轮加; 第百一十五轮起默认关, 不持久化)
 int   g_UnlockPlayersMode = 0;             // 第百一十五轮: 0 = 关(一个字节都不碰) / 1 = 把人数上限抬到 33; 插件不写 maxplayers
+bool  g_GelPaint = false;                  // 第百八十六轮 p2ds_gel: 0 = 关(恢复原版判定) / 1 = 每张图都当成声明了 paintinmap(下一次进图生效)
+bool  g_FileIdOn = true;                   // 第百九十轮 p2ds_fileid: 1 = 截图走 file_id(默认) / 0 = 每轮重发整张 base64(老行为)
 bool  g_SnapPendingSend = false;       // Snap 按下后延迟发送中(输入锁定, 2026-08-23)
 ULONGLONG g_SnapStartTick = 0;
 bool  g_HideUiForShot = false;         // 截图窗口期隐藏自绘 UI(聊天卡片), 防截进画面
@@ -670,6 +815,8 @@ bool  g_HideUiForShot = false;         // 截图窗口期隐藏自绘 UI(聊天�
 // 聊天"忙"状态(2026-08-23): AI 思考中 或 识图(<<SEE:>>)挂起期间都锁输入。
 // 之前识图挂起时 g_ChatState 被置 0 让位给视觉请求, 输入框短暂解锁,
 // 用户可借空隙发送文本打断工具循环——所有"输入框禁用"判定必须走这里
+bool ChatSending();
+
 bool ChatBusy() {
     // 2026-08-24: autoplay 首句发送后 g_AutoPlayLoop 恒真——输入栏全程锁定
     // (玩家只能 Stop; 或模型 <<C:p2ds_stop>> 结束自动游玩)
@@ -679,13 +826,28 @@ bool ChatBusy() {
            (g_AutoPlayLoop && !g_DevMode);
 }
 
+// 第百九十五轮(玩家 m03362「watching过程输入框会有一圈黄色 导致我以为不能回复」):
+// ChatBusy 把"autoplay 循环在跑"也算忙, 于是观察中(根本没在等回复)输入框也是禁用色,
+// 可实际上此刻回车是**可以插话**的(AskInterject: 空闲立刻问 / 忙则排队).
+// 判定"到底会不会吃掉你的输入"必须用这个函数, 不是 ChatBusy.
+bool ChatSending() {
+    return (g_ChatState == 1) || g_WaitingVision || g_WaitingFetch || g_SnapPendingSend;
+}
+
 // ---- DeepSeek 对话浮层(自绘聊天卡片, 替代游戏聊天) ----
-#define P2DS_CHAT_MAX_LINES     10
+// 2026-12-03 (玩家 m02477「无法滚动聊天窗口 划不上去」): 10 -> 64. 旧值意味着浮层里只有最近
+// 10 条消息, 而滚动条只在"折行后总行数 > 卡片 12 行"时才出现 —— 短消息一装得下就既没有条也
+// 没东西可滚, 玩家以为能翻到更早的记录. 64 条约等于 32 轮问答, 静态内存 +约 250 KB
+// (ChatLine 每条 4097 B), 折行缓存 s_Flat 64*32*16 ≈ 32 KB.
+#define P2DS_CHAT_MAX_LINES     64
 #define P2DS_CHAT_WIDTH         640.0f   // 2026-08-29: 520 太窄(用户要求加宽)
+// 第两百零五轮(玩家 m05669): autoplay 观察的"连续静止多久才截图". 1.5 -> 1.0 秒;
+// 另外动作刚结束不再立刻截图, 也按这个时长重新等一次 —— 给玩家留出插话/摆弄的空档.
+#define P2DS_AUTO_STILL_US      1000000LL
 #define P2DS_CHAT_FADE_AFTER    12000   // 最后一条消息后多久开始渐隐(ms)
 #define P2DS_CHAT_FADE_MS       3000    // 渐隐时长
-#define P2DS_CHAT_LINE_LEN      4096    // 单条消息文本上限(2026-08-29: 2048 会截断长回复, 加大)
-#define P2DS_CHAT_ENTRY_MAXLINES 32     // 单条消息最多显示行数(超长部分滚动可看, 不加省略号)
+#define P2DS_CHAT_LINE_LEN      12288   // 单条消息文本上限(2026-12-04: 4096 会把 max_tokens 4096 的长回复截掉三分之一)
+#define P2DS_CHAT_ENTRY_MAXLINES 128    // 单条消息最多显示行数(硬换行后 32 行只够一千多字; max_tokens 4096 的中文长回答约 100 行)
 #define P2DS_CHAT_FIXED_ROWS    12      // 卡片固定行数(2026-08-29: 8 行太少, 加长)
 struct ChatLine {
     bool fromUser;
@@ -693,6 +855,9 @@ struct ChatLine {
 };
 ChatLine      g_ChatLines[P2DS_CHAT_MAX_LINES];
 int           g_ChatLineCount = 0;
+// 2026-12-03 (玩家 m02554「滚到最上方打一行'已隐藏内容'之类的提示」): 浮层丢弃过多少条
+// 更早的消息. >0 时展平结果的第一行是一条"上面还有 N 条…"的灰色提示, 只有滚到最上面才看得到.
+int           g_ChatDropped   = 0;
 // 第百零七轮: 每帧开销统计(定义在这, 因为 14_Sprite 比 15_Hud 先包含, 状态页要用).
 double        g_ChatPerfMs     = 0.0;   // 对话浮层(折行缓存 + 绘制)的 60 帧均值
 int           g_ChatPerfFrames = 0;

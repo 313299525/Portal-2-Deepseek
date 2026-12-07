@@ -1,5 +1,50 @@
-﻿bool Init(CreateInterfaceFn engineFactory) {
+﻿// 磁盘上的运行时光标提示词/关卡描述与本版内嵌文本是否一致(第两百一十三轮, 玩家 m07591):
+// 只看版本指纹不够 —— 第一次见到 p2ds_prompt_stamp 时, 旧版本留下的 system_prompt.txt
+// 内容可能已经过时. 主提示词与 116 份关卡描述**都逐字节比**(总 90 KB 量级, 只在 Init 跑一次).
+// 第两百一十六轮之五(玩家 m08105): 原来关卡描述只比长度, 改一个字而长度不变就会漏 —— 那时
+// 版本指纹变了却判定"已经是最新", 还会把新指纹静默写回, 下次更不会提示. 内嵌版解不开
+// (Text 返回空串)时一律按"一致"算, 免得解压失败反而每次启动都亮更新按钮.
+static bool FileTextEquals(const char* path, const char* text) {
+    if (!text || !text[0]) return true;   // 内嵌版拿不到: 不当成"不一样"
+    const size_t want = strlen(text);
+    FILE* f = fopen(path, "rb");
+    if (!f) return false;
+    fseek(f, 0, SEEK_END);
+    const long size = ftell(f);
+    fseek(f, 0, SEEK_SET);
+    bool same = (size == (long)want);
+    if (same) {
+        char buf[4096];
+        size_t done = 0;
+        while (done < want) {
+            const size_t n = fread(buf, 1, sizeof(buf), f);
+            if (n == 0 || memcmp(buf, text + done, n) != 0) {
+                same = false;
+                break;
+            }
+            done += n;
+        }
+    }
+    fclose(f);
+    return same;
+}
+
+static bool RuntimePromptsMatchEmbedded() {
+    char path[MAX_PATH];
+    snprintf(path, sizeof(path), "%s\\system_prompt.txt", g_ContentDir);
+    if (!FileTextEquals(path, p2dsblob::Text(kP2dsSystemPrompt))) return false;
+    if (g_LevelWritePending) return true;   // 后台还在补写: 现在比一定不齐, 别因此误报
+    for (int i = 0; i < kP2dsLevelFileCount; ++i) {
+        snprintf(path, sizeof(path), "%s\\level_description\\%s", g_ContentDir, kP2dsLevelFiles[i].name);
+        if (!FileTextEquals(path, p2dsblob::Text(*kP2dsLevelFiles[i].blob))) return false;
+    }
+    return true;
+}
+
+bool Init(CreateInterfaceFn engineFactory) {
     if (g_Hooked) return true;
+    g_ConVarCreated = 0;     // 第两百一十八轮: cvar 记账按"这一次载入"算, 热重载后重新数
+    g_ConVarDestroyed = 0;
 
     // 0. 重置状态
     s_WasLButtonDown = false;
@@ -87,6 +132,7 @@
     g_SaveFeedbackText[0] = 0;
     g_ChatState = 0;
     g_ChatLineCount = 0;
+    g_ChatDropped = 0;
     g_ChatScroll = 0;
     g_LastChatTick = 0;
     g_WheelDelta = 0;
@@ -132,23 +178,43 @@
     p2dscrash::Note("plugin init: content=%s", g_ContentDir);
     WriteMapListFile();              // v0.6.0: 扫 maps 目录, 写 available_maps.txt(见 BuildMapList)
     p2dsagent::SetScreenshotNameProvider(&LastScreenshotName);   // 截图实际文件名回传(2026-08-23)
+    // 第两百一十三轮: 内嵌提示词改存 MSZIP 压缩块, 这里把解压失败日志接到控制台
+    p2dsblob::SetLog(ConsoleMsg);
     ReleaseLevelDescriptions();      // 释放内嵌关卡描述(缺失才写; 2026-08-29 起
                                      // 缺失文件后台分帧补写, 加载不被写盘阻塞)
     // 2.1 立即释放系统提示词到运行时目录(2026-08-22 用户要求): 插件一加载就写,
     //     不用等首次聊天; 与关卡描述同策略——文件已存在则不覆盖(尊重玩家自定义
     //     的 system_prompt.txt). LoadSystemPrompt 内部实现"缺失才写".
     {
-        char* sysBuf = static_cast<char*>(malloc(P2DS_SYS_PROMPT_MAX));   // 堆; v0.6.0: 64 KB -> 128 KB
-        if (sysBuf) {
-            LoadSystemPrompt(sysBuf, P2DS_SYS_PROMPT_MAX);
-            free(sysBuf);
-        }
+        char* sysBuf = LoadSystemPrompt();   // 缺失就写回内嵌版; 内容留到首次聊天时再读
+        free(sysBuf);
     }
     // autoplay 提示词例外(2026-08-24 用户要求): **不检测是否存在, 每次加载
     // 都无条件覆盖刷新**(内嵌版总是最新; autoplay 是开发者功能, 不需要玩家
     // 自定义运行时版本), 见 ReleaseAutoplayPrompt.
     ReleaseAutoplayPrompt();
     ReleaseRefDocs();                // v0.8.0: 参考资料(关卡清单/指令手册/结构常识)无条件覆盖刷新
+    // 第两百一十三轮: 内嵌提示词指纹 + 内容级比较 —— 只有"版本变了"**而且**磁盘上的运行时
+    // 文件确实和本版内嵌文本不一样, 才在欢迎卡片上提示"内嵌提示词可能已更新"并给一个
+    // 立即更新按钮(玩家 m07408/m07591). 只看指纹会漏: 第一次见到这个键时旧版本留下的
+    // system_prompt.txt 内容已经过时, 却被静默当成最新(玩家 m07591 因此找不到按钮).
+    // 指纹末尾的 +f2 是记录格式版本 —— 加上它就等于让之前那条静默采纳的记录作废.
+    snprintf(g_EmbedStamp, sizeof(g_EmbedStamp), "%s+%s+f2", kP2dsPromptStamp, kP2dsLevelStamp);
+    {
+        const bool stampDiffers = (g_SavedStamp[0] == 0) || (_stricmp(g_SavedStamp, g_EmbedStamp) != 0);
+        const bool fileDiffers = stampDiffers && !RuntimePromptsMatchEmbedded();
+        g_PromptUpdateNeeded = fileDiffers;
+        if (stampDiffers) {
+            ConsoleMsg("P2DS: prompts: embedded %s, released %s, runtime files %s\n",
+                       g_EmbedStamp, g_SavedStamp[0] ? g_SavedStamp : "(none)",
+                       fileDiffers ? "outdated - the welcome card offers an update" : "already current");
+        }
+        if (stampDiffers && !fileDiffers) {
+            // 新装 / 文件已经和本版一致: 记下指纹, 不打扰玩家
+            snprintf(g_SavedStamp, sizeof(g_SavedStamp), "%s", g_EmbedStamp);
+            SaveSettings();
+        }
+    }
     // 2026-08-24: autoplay 不持久化, 载入时恒为普通模式(用户要求: 载入默认
     // 不开自动游玩, 防止误清历史/误切 conv_autoplay_* 会话导致加载错对话);
     // 玩家需要时手动开 p2ds_autoplay / 设置页 AutoPlay 按钮.
@@ -215,6 +281,9 @@
             PauseSlotBind(0);
             // 注入给 FileAgent: AI 可用 <<C:命令>> 执行游戏控制台命令
             p2dsagent::SetConsoleExec(engineClient, ClientCmd, ExecuteClientCmd);
+            // 第两百二十轮之二(玩家 m08742): 换关类命令走引擎原始 Cbuf_AddText,
+            // 不再过 ClientCmd 的 FCVAR_CLIENTCMD_CAN_EXECUTE 检查(那会把 map 拒掉)
+            p2dsagent::SetEngineCbufAddText(g_CbufAddText);
             p2dmeta::Init(engineClient);   // 玩家名+坐标元数据(<<C:>> 同款注入)
         }
     }
@@ -388,7 +457,7 @@
                                              FCVAR_NONE);
                 // 世界坐标精灵(第七十三轮, 玩家 m07456): 先把玩家自备的 bag.vmt 画出来
                 g_CmdSprite = new ConCommand("p2ds_sprite", &CmdSprite,
-                                             "p2ds_sprite [sub] - draw a world sprite from a vmt (default materials/bag.vmt); no args = status. Every subcommand also exists as its own command (p2ds_sprite_on / _off / _status / _diag / _fov / _occ, ...), see p2ds_sprite_list (2026-11-19)",
+                                             "p2ds_sprite [sub] - draw a world sprite from a vmt (default materials/moyu.vmt); no args = status. Every subcommand also exists as its own command (p2ds_sprite_on / _off / _status / _diag / _fov / _occ, ...), see p2ds_sprite_list (2026-11-19)",
                                              FCVAR_NONE);
                 // 崩溃取证(第七十轮): 玩家不用等真崩就能验证黑匣子管道
                 g_CmdCrashNow = new ConCommand("p2ds_crashnow", &CmdCrashNow,
@@ -397,7 +466,7 @@
                 // 手动预缓存(第七十九轮, 玩家点名要的通用工具; 2026-11-29 改名 p2ds_precache)
                 // 欢迎页面手动触发(第百四十二轮, 玩家 m01291 "加一个手动触发的指令 要不不好调试")
                 g_CmdWelcome = new ConCommand("p2ds_welcome", &CmdWelcome,
-                                              "p2ds_welcome [reset] - show the welcome card right now for 5 s (any key or a mouse click closes it). reset = also forget the 'already seen this version' mark in settings.cfg, so the next load shows it again",
+                                              "p2ds_welcome [reset|update] - show the welcome card right now for 5 s (any key or a mouse click closes it). reset = also forget the 'already seen this version' mark in settings.cfg, so the next load shows it again. update = also force the 'embedded prompts may have changed' hint and its Update button, to preview that UI (settings.cfg and the released files are not touched)",
                                               FCVAR_NONE);
                 g_CmdPrecache = new ConCommand("p2ds_precache", &CmdPrecache,
                                                "p2ds_precache <model-or-material> [more...] - ask the engine to precache it and print the index it returned (>=0 = accepted), plus IsModelPrecached before/after. Handy before building entities or textures",
@@ -459,6 +528,11 @@
                     PathRegisterCmds(cvar);
                     // 第百五十一轮: 情境系统的 12 条 p2ds_scene_* 命令
                     SceneRegisterCmds(cvar);
+    // 第百六十四轮: 准星体系(3 条命令) + 读回 p2ds_content\crosshair.cfg
+    CrossRegisterCmds(cvar);
+    CrossLoadFromDisk();
+    EntRegisterCmds(cvar);            // 第百七十八轮: p2ds_ent 实体数据探针
+    PotatoRegisterCmds(cvar);         // 第两百二十四轮: p2ds_potato 土豆枪嘴部光
                     // 第九十七轮(玩家 m01079): 把每个子命令都注册成独立的 p2ds_sprite_* 命令(见 14_Sprite.inc 的命令表)
                     SpriteRegisterSubCmds(cvar);
                     RegisterConCommand(cvar, g_CmdPrecache);
@@ -522,7 +596,7 @@
                                          "Show the on-screen voice input panel (recording seconds, recognized text, latency): 1/on (default) = show, 0 = off (2026-11-14)",
                                          false, 0, false, 0);
                 g_VarLevelBrief = new ConVar("p2ds_levelbrief", "1", FCVAR_NONE,
-                                             "Attach the level brief to the first question after entering a map: 1/on (default) = attach, 0 = off",
+                                             "Attach the level brief to the first question after entering a map: 1/on (default) = attach, 0 = off. Auto-play never attaches it (the model reads the level description itself when stuck)",
                                              false, 0, false, 0);
                 g_VarVoiceKey = new ConVar("p2ds_voice_key", "", FCVAR_NONE,
                                            "Key bound to +p2ds_voice for voice input (e.g. mouse3 / v / f5; empty = not bound). Set it from the settings page or here; the plugin binds it for you",
@@ -531,8 +605,8 @@
                 // 启动都喊 "unable to link p2ds_fetch and p2ds_fetch because one or more is a ConCommand".
                 // 开关改由命令自己处理(p2ds_fetch 0|1), 值存在 g_FetchEnabled, 仍写进 settings.cfg.
                 // v0.6.0: 多帧历史 —— 每轮额外把最近 N 轮的截图一起重挂(0 = 只挂当前帧)
-                g_VarFrames = new ConVar("p2ds_frames", "4", FCVAR_NONE,
-                                         "How many previous screenshots to re-attach to each request (0..8; 0 = current frame only). More frames = the AI remembers what it just saw, at the cost of extra image tokens per round (2026-11-14)",
+                g_VarFrames = new ConVar("p2ds_frames", "80", FCVAR_NONE,
+                                         "How many previous screenshots to re-attach to each request (0..80; 0 = current frame only; default = whole window). Since Files API file_id (2026-12-03) the same screenshot is uploaded once, so re-attaching the whole window only costs image tokens",
                                          true, 0, true, P2DS_FRAMES_LIMIT);
                 // 第六十三轮: 界面配色 —— 整套界面共用一个色相, 默认 230(原来的蓝)
                 // 故意不带 min/max(第六十四轮): 引擎会在进回调之前把值夹住(非数字 -> 0, 999 -> 359),
@@ -551,6 +625,92 @@
                 g_VarUnlockPlayers = new ConVar("p2ds_unlockplayers", "0", FCVAR_NONE,
                                                 "DEVELOPER: raise the engine's player cap to 33 slots (its own player array is 0..32). 0 = off (restores every patched byte, default), 1 = on. Not saved to settings.cfg - it starts off every launch. It never writes maxplayers: whatever the server/map set stays. Extra slots do not spawn anyone, and a single-player map with more than 1 player runs multiplayer rules (no pause). Needs -allowspectators on the command line, which the post-build step already adds",
                                                 false, 0, false, 0);
+                // 第百八十六轮: 让没有 paintinmap 的地图也能喷凝胶 —— 只放宽"这张图许不许喷"这一条,
+                // 凝胶从哪来(刷涂料/刷地板)由玩家自己解决. 0 = 关(逐字节还原, 默认) / 1 = 每张图都当成开.
+                // 不写 settings.cfg, 每次启动都是 0; 打开后**下一次进图**才生效(当前图的光图页已按"没凝胶"分配完).
+                g_VarGel = new ConVar("p2ds_gel", "0", FCVAR_NONE,
+                                      "DEVELOPER: let every map be paintable even when it never declared paintinmap. 0 = off (restores every patched byte, default), 1 = on. Not saved to settings.cfg - it starts off every launch. It only removes the map's veto: the paint itself still has to come from somewhere (paint spheres/brushes on your side). Takes effect on the next map load",
+                                      false, 0, false, 0);
+                // 第两百二十轮之八(玩家 m09168): 读档守门. 换掉引擎 load 命令的回调, 读档前把
+                // 凝胶补丁还回去 —— 开着 p2ds_gel 读一份"没重进地图就存下来"的档, 引擎复原实体
+                // 时会申请 2147483648 字节(OUT OF MEMORY)直接带走进程. 1 = 守门(默认) / 0 = 老行为.
+                // 不写 settings.cfg; 找不到 load 命令或回调不在 engine.dll 里就一个字节都不改.
+                g_VarGelLoadGuard = new ConVar("p2ds_gel_loadguard", "1", FCVAR_NONE,
+                                               "Restore the paint patch before a savegame is loaded, so loading a save that was made without paint cannot run the engine out of memory. 1 = guarded (default), 0 = off (the old behavior). Not saved to settings.cfg",
+                                               false, 0, false, 0);
+                // 第百九十轮: 截图先上传 Files API 换 file_id, 之后每轮只传 id(默认开).
+                // 关掉 = 老行为(每轮把整张图 base64 重发). 不写 settings.cfg, 每次启动都是开;
+                // 上传带 2 小时有效期(第百九十二轮从 1 小时改的), 服务端自动回收, 不会在账号里越堆越多.
+                g_VarFileId = new ConVar("p2ds_fileid", "1", FCVAR_NONE,
+                                         "Upload each screenshot once and reference it by file_id afterwards (default 1). 0 = inline base64 every round (old behavior). Not saved to settings.cfg - it starts on every launch. Any failure (upload error, rejected id) falls back to inline base64 automatically; uploaded files expire server-side after 2 hours",
+                                         false, 0, false, 0);
+                // 第百九十四轮(玩家 m02955 autoplay 过关前 0xc0000374 堆破坏): 阶段边界上翻一次堆,
+                // 把"哪一步之后堆坏了"钉出来. 只在诊断时关; 每 2 秒最多一次全堆校验, 不掉帧.
+                // 第两百零二轮(玩家 m05219): 默认改成 1 —— 不知道哪一次会崩, 先一直开着夹;
+                // 等问题解决再 p2ds_heapcheck 0. 换关时那几次校验是最贵的一档, 会有一点点卡顿.
+                g_VarHeapCheck = new ConVar("p2ds_heapcheck", "1", FCVAR_NONE,
+                                            "Validate the process heap at stage boundaries (chat request/finish, paint frame, screenshot, level shutdown/init, overlay clear, console exec) so a 0xc0000374 crash leaves a bracket. Default 1; 0 turns it off; 2 = self test (writes crash\\heap_test.txt and shows the alert in the chat card, does not touch the heap). At most one full validation every 2 seconds. Not saved to settings.cfg",
+                                            false, 0, false, 0);
+                // 第百九十三轮(玩家 m02748「载入插件时界面闪一下消失 然后等3秒」): 引擎换场景时
+                // 我们按住多久不画. 3000 是第百二十九轮的定案值, 玩家 m02886 实机试过 1500 也正常
+                // (HUD/暂停/控制台都对), 所以默认取 1500; 出问题就 p2ds_ui_hold 3000 回定案值.
+                g_VarUiHold = new ConVar("p2ds_ui_hold", "1500", FCVAR_NONE,
+                                         "Milliseconds to skip all drawing after a scene change (level load / back to menu / resolution change). Default 1500 (verified on m02886); raise it back to 3000 if the HUD ever comes back broken. Not saved to settings.cfg",
+                                         true, 0, true, 10000);
+                // 第百九十九轮: 流式输出(打字机效果). 默认开; 关掉 = 等整份回复再显示(老行为).
+                // 不写 settings.cfg, 每次启动都是开. 服务端不认流式会自动退回非流式, 不死板.
+                g_VarStream = new ConVar("p2ds_stream", "1", FCVAR_NONE,
+                                         "Stream the reply token by token (default 1). 0 = wait for the whole reply (old behavior). Not saved to settings.cfg - it starts on every launch. If the server ever rejects streaming, requests fall back to non-streaming automatically",
+                                         false, 0, false, 0);
+                // 第百九十九轮: 思考窗口(右上角). 0 = 不显示 / 1 = 只在暂停菜单 / 2 = 一直显示(默认).
+                // 名字带 win 是为了跟 p2ds_thinking(深度思考开关)分开, 别让玩家以为关了它就不思考.
+                // 只影响画面, 不影响请求; 不写 settings.cfg.
+                g_VarThink = new ConVar("p2ds_thinkwin", "2", FCVAR_NONE,
+                                        "Show the streaming reasoning window: 0 = never, 1 = only in the pause menu, 2 = always (default). Drawing only - it costs no tokens. Not saved to settings.cfg",
+                                        false, 0, false, 0);
+                // 第两百零七轮(玩家 m06075): 空间资源回收. 一张图离开视野(窗口丢批 / 重要截图
+                // 被挤掉或修剪 / 上下文清空)时删本地 jpg, 并 DELETE /files/:id 释放服务端那份.
+                // 关掉只是不删文件, 队列照收照丢 —— 想自己留图时用.
+                g_VarReclaim = new ConVar("p2ds_reclaim", "1", FCVAR_NONE,
+                                          "Delete screenshots that fell out of the window (local jpg + DELETE /files/<id> on the server). 0 = keep every file. Not saved to settings.cfg",
+                                          false, 0, false, 0);
+                // 第两百零九轮(玩家 m06974): 界面语言. 0 = English, 1 = 中文(默认),
+                // 2 = 日本語 / 3 = Русский(第两百一十五轮预留: 词表还没填, 选了会被拒绝).
+                // 非英文只出现在屏幕上; 控制台与日志保持英文(引擎控制台没有中文字形).
+                g_VarLang = new ConVar("p2ds_lang", "1", FCVAR_NONE,
+                                       "Interface language: 0 = English, 1 = Chinese (default), 2 = Japanese / 3 = Russian = reserved slots with no translations yet (picking them is refused). Console/log lines stay English. Saved to settings.cfg; takes effect immediately",
+                                       false, 0, false, 0);
+                // 第两百一十七轮: 漏翻审计(只在会话内有效, 不落盘) —— 加完新文案之后开一下,
+                // 把游戏里能看到的每一块都点一遍, 控制台就会列出没进词表的句子.
+                g_VarLangAudit = new ConVar("p2ds_lang_audit", "0", FCVAR_NONE,
+                                            "Log UI lines that have no translation for the current language (max 64, console only).",
+                                            false, 0, false, 0);
+                // 第两百一十八轮(玩家 m08439「退出p2ds时游戏崩溃」): 退出期诊断. 平时关着;
+                // 打开后本 DLL 钉在进程里、卸载时黑匣子不收回, 下次退出崩溃就能拿到带模块名的报告.
+                // 钉住之后不能热重载, 查完重开游戏即可; 不进 settings.cfg.
+                g_VarCrashPin = new ConVar("p2ds_crash_pin", "0", FCVAR_NONE,
+                                           "Keep this DLL mapped and the crash box armed after plugin_unload, so a crash during engine shutdown still writes a report with module names. Diagnostic only; once on, restart the game to undo it (the plugin cannot be hot-reloaded). Not saved to settings.cfg",
+                                           false, 0, false, 0);
+                // 第两百零一轮(玩家 m04534): 回血 / 摔落伤害. 回血默认按引擎原样(1);
+                // 摔伤默认关(0) —— Portal 本来摔不死, 想要摔伤才打开.
+                // p2ds_regen 关掉不改内存: 把引擎的 sv_regeneration_force_on 写 0, 它自己的
+                // change 回调会把全局实体 player_regenerates_health 压成 OFF.
+                // 摔伤打开后会把规则虚表第 62 槽换成我们的函数(名字/数值先在设置里调好再开).
+                g_VarRegen = new ConVar("p2ds_regen", "1", FCVAR_NONE,
+                                        "Regenerate health after taking damage (Portal default: on). 0 = no automatic healing at all. Implemented by writing the engine cvar sv_regeneration_force_on, so nothing is patched in memory. Saved to settings.cfg",
+                                        false, 0, false, 0);
+                g_VarRegenWait = new ConVar("p2ds_regen_wait", "1.0", FCVAR_NONE,
+                                            "Seconds after the last damage before healing starts (engine sv_regeneration_wait_time, default 1.0, then +1 HP per tick). Saved to settings.cfg",
+                                            true, 0.0f, true, 60.0f);
+                g_VarFallDamage = new ConVar("p2ds_falldamage", "0", FCVAR_NONE,
+                                             "Take fall damage like Half-Life 2 (default 0 = Portal behavior, falling never hurts). 1 = hook the game rules virtual FlPlayerFallDamage; damage, landing sound and death screen stay engine-side. Saved to settings.cfg",
+                                             false, 0, false, 0);
+                g_VarFallSafe = new ConVar("p2ds_fall_safe", "580", FCVAR_NONE,
+                                           "Landing speed (units/s) that still hurts nobody. Engine constant PLAYER_MAX_SAFE_FALL_SPEED = 580. Saved to settings.cfg",
+                                           true, 0.0f, true, 4096.0f);
+                g_VarFallScale = new ConVar("p2ds_fall_scale", "0.2252", FCVAR_NONE,
+                                            "Damage per 1 unit/s above the safe speed. Engine constant 100/(1024-580) = 0.2252. Saved to settings.cfg",
+                                            true, 0.0f, true, 10.0f);
                 RefreshUiPalette();   // 第六十三轮: 先按已载入的色相把整块调色板算好(绘制处都用它)
                 g_KeyInitDone = false;   // Create 阶段引擎可能以默认值触发回调, 先屏蔽防误写
                 if (CreateConVarObj(g_VarModel, &OnModelChanged) &&
@@ -570,7 +730,25 @@
                     CreateConVarObj(g_VarFrames, &OnFramesChanged) &&
                     CreateConVarObj(g_VarUiColor, &OnUiColorChanged) &&
                     CreateConVarObj(g_VarUiTone, &OnUiToneChanged) &&
-                    CreateConVarObj(g_VarUnlockPlayers, &OnUnlockPlayersChanged)) {
+                    CreateConVarObj(g_VarUnlockPlayers, &OnUnlockPlayersChanged) &&
+                    CreateConVarObj(g_VarGel, &OnGelChanged) &&
+                    CreateConVarObj(g_VarGelLoadGuard, &OnGelLoadGuardChanged) &&
+                    CreateConVarObj(g_VarFileId, &OnFileIdChanged) &&
+                    CreateConVarObj(g_VarUiHold, &OnUiHoldChanged) &&
+                    CreateConVarObj(g_VarHeapCheck, &OnHeapCheckChanged) &&
+                    CreateConVarObj(g_VarStream, &OnStreamChanged) &&
+                    CreateConVarObj(g_VarThink, &OnThinkChanged) &&
+                    CreateConVarObj(g_VarReclaim, &OnReclaimChanged) &&
+                    CreateConVarObj(g_VarLang, &OnLangChanged) &&
+                    CreateConVarObj(g_VarLangAudit, &OnLangAuditChanged) &&
+                    CreateConVarObj(g_VarCrashPin, &OnCrashPinChanged) &&
+                    CreateConVarObj(g_VarRegen, &OnRegenChanged) &&
+                    CreateConVarObj(g_VarRegenWait, &OnRegenWaitChanged) &&
+                    CreateConVarObj(g_VarFallDamage, &OnFallDamageChanged) &&
+                    CreateConVarObj(g_VarFallSafe, &OnFallSafeChanged) &&
+                    CreateConVarObj(g_VarFallScale, &OnFallScaleChanged)) {
+                    // 第两百零一轮: 先把引擎 cvar 接口交给规则模块, 下面的同步回调才走得通.
+                    p2dsrules::SetCvarInterface(cvar);
                     // 把已加载的设置同步进 cvar(回调会归一化并保存)
                     SetVarString(g_VarModel, g_Model);
                     g_KeyInitDone = true;   // 同步真实密钥时让回调生效(存储 + 保存 + 回写掩码)
@@ -603,6 +781,51 @@
                     char toneBuf[8];
                     snprintf(toneBuf, sizeof(toneBuf), "%d", g_UiTone);
                     SetVarString(g_VarUiTone, toneBuf);
+                    // 第百九十九轮: 流式开关每次都显式下发一遍 —— 卸载时我们把它关掉了,
+                    // DLL 若没被真正重映射, P2dsNet 那边的静态量还停在"关".
+                    p2dsnet::SetStreamEnabled(g_StreamOn);
+                    SetVarString(g_VarStream, g_StreamOn ? "1" : "0");
+                    char thinkBuf[8];
+                    snprintf(thinkBuf, sizeof(thinkBuf), "%d", g_ThinkMode);
+                    SetVarString(g_VarThink, thinkBuf);
+                    // 第两百零七轮: 回收开关也要显式下发一遍(建 cvar 时回调被 g_KeyInitDone 挡住了)
+                    p2dsnet::SetScreenshotReclaimEnabled(g_ReclaimOn);
+                    SetVarString(g_VarReclaim, g_ReclaimOn ? "1" : "0");
+                    // 第两百零九轮: 界面语言也要显式下发(建 cvar 时回调同样被 g_KeyInitDone 挡住)
+                    {
+                        char langBuf[8];
+                        snprintf(langBuf, sizeof(langBuf), "%d", g_Lang);
+                        SetVarString(g_VarLang, langBuf);
+                    }
+                    SetVarString(g_VarLangAudit, g_LangAudit ? "1" : "0");   // 审计开关(会话内, 默认关)
+                    SetVarString(g_VarCrashPin, g_CrashPin ? "1" : "0");     // 退出期诊断(默认关)
+                    // 第两百零一轮: 回血 / 摔伤(先同步 cvar, 再按 cfg 里的值真正下发一遍)
+                    SetVarString(g_VarRegen, g_RegenOn ? "1" : "0");
+                    {
+                        char regenWaitBuf[32];
+                        snprintf(regenWaitBuf, sizeof(regenWaitBuf), "%.2f", (double)g_RegenWait);
+                        SetVarString(g_VarRegenWait, regenWaitBuf);
+                    }
+                    SetVarString(g_VarFallDamage, g_FallDamageOn ? "1" : "0");
+                    {
+                        char fallSafeBuf[32];
+                        snprintf(fallSafeBuf, sizeof(fallSafeBuf), "%.1f", (double)g_FallSafeSpeed);
+                        SetVarString(g_VarFallSafe, fallSafeBuf);
+                        char fallScaleBuf[32];
+                        snprintf(fallScaleBuf, sizeof(fallScaleBuf), "%.4f", (double)g_FallScale);
+                        SetVarString(g_VarFallScale, fallScaleBuf);
+                    }
+                    // 回调上面已经按值下发过, 这里再显式来一次: 引擎此刻可能还没有那两个 cvar
+                    // (server.dll 的 ConVar 在进图前就注册好了, 但 FindCommandBase 早取也可能取不到).
+                    p2dsrules::ApplyRegen(g_RegenOn, g_RegenWait);
+                    if (g_FallDamageOn) p2dsrules::InstallFallDamage(g_FallSafeSpeed, g_FallScale);
+                    // 第两百零二轮(玩家 m05219): 堆体检默认开, 但建 cvar 时回调被 g_KeyInitDone 挡掉了,
+                    // 这里显式下发一遍 —— 否则 s_On 会停在模块默认值, cvar 说什么都不算数.
+                    p2dsheap::SetEnabled(true);
+                    SetVarString(g_VarHeapCheck, "1");
+                    ConsoleMsg("P2DS: heap check is ON by default - after a crash send back the line "
+                               "\"HEAP CORRUPTED - detected at stage X; last good stage Y\" (p2ds_heapcheck 0 turns it off, "
+                               "2 shows what the in-game alert looks like)\n");
                     {
                         char unlockBuf[8];
                         snprintf(unlockBuf, sizeof(unlockBuf), "%d", g_UnlockPlayersMode);
@@ -618,6 +841,8 @@
                     }
                 }
                 g_KeyInitDone = true;
+                // 第两百二十轮之八: cvar 全部建好、回调已放行, 这时才装读档守门(它要 FindCommandBase)
+                InstallGelLoadGuard();
                 // 启动提示(2026-11-14): 语音输入靠玩家自己 bind, 这里只报一句怎么用
                 // 2026-11-14: 启动时把关键开关打一遍 —— 设置页徽标 / cvar / 请求参数
                 // 三方对齐, 一眼看出 cfg 到底载入了什么
@@ -630,7 +855,7 @@
             // 用途: 若 Paint 钩子在用户版本上异常(验证不通过/绘制不显示),
             // 控制台 p2ds_paintmode 1 可立即切回旧面板路径, 无需重编译.
             g_VarPaintMode = new ConVar("p2ds_paintmode", "0", FCVAR_NONE,
-                                        "draw path: 0=auto, 1=panel-driven path, 2=force per-frame Paint",
+                                        "draw path: 0=auto, 1=panel path, 2=per-frame Paint",
                                         false, 0, false, 0);
             if (!CreateConVarObj(g_VarPaintMode, &OnPaintModeChanged)) {
                 ConsoleMsg("P2DS: WARNING: cannot register p2ds_paintmode\n");
@@ -707,14 +932,19 @@
 
     // 9.8 第百二十九轮: 引擎每次换场景都会把我们卸掉再装回来(一局能看到 8 次 UI init),
     // 也就是说 Init 本身就发生在换关窗口里 —— 装完钩子先按住 1 秒, 别在这一拍开绘制括号.
-    UiHoldDrawing("the plugin was (re)loaded", 1000);
+    // 第百九十三轮(玩家 m02748): 除了 1 秒, 还要等 SetGameState 真的报出场景切换 —— 场景切换
+    // 往往比这 1 秒晚, 按住到期后画出的那一两帧就是玩家看到的"闪一下消失"。
+    // 只在地图里等场景切换: 主菜单启动时不会有切换, 等了只会白按住两秒.
+    const bool reloadInLevel = g_CurLevelName[0] != 0;
+    UiHoldDrawing("the plugin was (re)loaded", 1000, reloadInLevel);
 
     // 9.9 第百四十二轮(玩家 m01291): 欢迎页面 —— 版本串与 settings.cfg 里记下的不一样就显示一次,
     // 并立刻把新版本写回 cfg(同一进程里每张图都会再跑 Init, 但那时版本已经对上了).
     // 5 秒后自动消失; 任意键 / 鼠标键由 GameWndProc 立刻关掉(见 DrawWelcome).
     // 第百四十三轮(玩家 m01662: 清空 cfg 也没看到欢迎 UI): Init 这一刻 g_Surface 还是空的, 所以这里只排队,
     // 真正亮起来 + 把版本写回 cfg 放到 UiFrameTick 等 surface 就绪(见 P2dsUi_08_Draw.inc).
-    if (strcmp(g_WelcomeSeen, P2DS_VERSION_STR) != 0) g_WelcomePending = true;
+    // 第两百一十三轮: 内嵌提示词待更新时也亮一次(版本串没变也要给"立即更新"按钮)
+    if (strcmp(g_WelcomeSeen, P2DS_VERSION_STR) != 0 || g_PromptUpdateNeeded) g_WelcomePending = true;
 
     // 9.10 第百四十二轮(玩家 m01295): 像 SAR 一样, 每次进游戏在控制台打一块欢迎信息.
     // 玩家 m01602 交代: 插件不是每次换关都重载, 所以 static 标记就能保证"一次进程只打一次".

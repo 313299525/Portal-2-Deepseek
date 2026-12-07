@@ -153,7 +153,7 @@ void PathUiBuildWidgets() {
     if (x + S(56.0f) < g.ptX1) {
         static char s_stopLbl[48];
         const bool selStop = (g_PathUiSel >= 0 && g_PathUiSel < g_SpritePathCount && g_SpritePath[g_PathUiSel].stop != 0);
-        snprintf(s_stopLbl, sizeof(s_stopLbl), "Stop pt: %s", selStop ? "ON" : "off");
+        snprintf(s_stopLbl, sizeof(s_stopLbl), Tr("Stop pt: %s"), selStop ? Tr("ON") : Tr("off"));
         PathUiAddBtn(s_stopLbl, x, g.btnY1, S(76.0f), PU_STOPPT);
     }
     x = g.ptX0;
@@ -162,8 +162,8 @@ void PathUiBuildWidgets() {
     // 模式按钮直接显示当前值(玩家 m08253: 默认不循环, 但要看得见现在是什么状态) ——
     // 静态缓冲, 每帧重建时指针不变, 按钮里存的是指针.
     static char s_modeLbl[40];
-    snprintf(s_modeLbl, sizeof(s_modeLbl), "Mode: %s",
-             g_SpritePathMode == 1 ? "loop" : (g_SpritePathMode == 2 ? "pingpong" : "once"));
+    snprintf(s_modeLbl, sizeof(s_modeLbl), Tr("Mode: %s"),
+             Tr(SpritePathModeName(g_SpritePathMode)));
     PathUiAddBtn(s_modeLbl, x, g.btnY2, S(104.0f), PU_MODE);  x += S(110.0f);
     PathUiAddBtn("Export",  x, g.btnY2, S(64.0f), PU_EXPORT); x += S(70.0f);
     if (x + S(56.0f) < g.ptX1) PathUiAddBtn("Close", x, g.btnY2, S(56.0f), PU_CLOSE);
@@ -354,21 +354,21 @@ void PathUiRun(int action) {
         if (t < 0.0f) t = 0.0f;   // 0 = 这一段瞬移(第百三十三轮: t == 0 就是瞬移)
         if (t > kSpritePathMaxT) t = kSpritePathMaxT;
         p.t = t;
-        snprintf(msg, sizeof(msg), "point %d: %.2f s -> %.2f s%s", g_PathUiSel + 1, (double)was, (double)t,
-                 (t <= 0.0f) ? " (instant jump)" : "");
+        snprintf(msg, sizeof(msg), Tr("point %d: %.2f s -> %.2f s%s"), g_PathUiSel + 1, (double)was, (double)t,
+                 (t <= 0.0f) ? Tr(" (instant jump)") : "");
         PathUiSay(msg);
         break; }
     case PU_MODE:
         g_SpritePathMode = (g_SpritePathMode + 1) % 3;
-        snprintf(msg, sizeof(msg), "mode %s", SpritePathModeName(g_SpritePathMode));
+        snprintf(msg, sizeof(msg), Tr("mode %s"), Tr(SpritePathModeName(g_SpritePathMode)));
         PathUiSay(msg);
         break;
     case PU_STOPPT: {
         if (g_PathUiSel < 0 || g_PathUiSel >= g_SpritePathCount) { PathUiSay("pick a point on the right first"); return; }
         SpritePathPoint& p = g_SpritePath[g_PathUiSel];
         p.stop = p.stop ? 0 : 1;
-        snprintf(msg, sizeof(msg), "point %d: stop point %s (%d in this route)", g_PathUiSel + 1,
-                 p.stop ? "on" : "off", SpritePathStopCount());
+        snprintf(msg, sizeof(msg), Tr("point %d: stop point %s (%d in this route)"), g_PathUiSel + 1,
+                 p.stop ? Tr("on") : Tr("off"), SpritePathStopCount());
         PathUiSay(msg);
         break; }
     case PU_GO: {
@@ -648,7 +648,7 @@ void DrawPathEditor() {
     if (!g_Surface) return;
     PathUiBuildWidgets();
     const PathUiGeom& g = g_PathUiGeom;
-    int tall = (GetFontTall && g_Font) ? GetFontTall(g_Surface, g_Font) : S(15.0f);
+    int tall = (GetFontTall && UiFont()) ? GetFontTall(g_Surface, UiFont()) : S(15.0f);
     if (tall <= 0) tall = S(15.0f);
     const Color textCol  = UiRgb(232, 236, 242, 240);
     const Color dimCol   = UiRgb(150, 160, 172, 220);
@@ -663,23 +663,23 @@ void DrawPathEditor() {
     DrawRect(g.px, g.py, g.px + g.pw, g.py + S(26.0f), UiWithAlpha(g_Pal.barBg, 250));
     DrawRect(g.px, g.py, g.px + g.pw, g.py + 1, accent);
     char line[256];
-    snprintf(line, sizeof(line), "p2ds_path - route editor   (developer)");
+    snprintf(line, sizeof(line), Tr("p2ds_path - route editor   (developer)"));
     DrawText(g.px + S(12.0f), g.py + S(5.0f), textCol, line);
-    snprintf(line, sizeof(line), "%s   %s   %d point(s)   mode %s",
-             g_SpritePathName[0] ? g_SpritePathName : "(unnamed)",
-             g_SpritePathRecord ? "RECORDING" : (g_SpritePathHeld ? "holding at a stop" : (g_SpritePathOn ? "walking" : "stopped")),
-             g_SpritePathCount, SpritePathModeName(g_SpritePathMode));
+    snprintf(line, sizeof(line), Tr("%s   %s   %d point(s)   mode %s"),
+             g_SpritePathName[0] ? g_SpritePathName : Tr("(unnamed)"),
+             g_SpritePathRecord ? Tr("RECORDING") : (g_SpritePathHeld ? Tr("holding at a stop") : (g_SpritePathOn ? Tr("walking") : Tr("stopped"))),
+             g_SpritePathCount, Tr(SpritePathModeName(g_SpritePathMode)));
     DrawText(g.px + S(300.0f), g.py + S(5.0f), accent, line);
     // 表头顺带写清"现在看到的是第几到第几"(玩家 m08598: 底下还有东西要看得出来)
     {
         const int shown = (g_PathUiNameCount < g.listRows) ? g_PathUiNameCount : g.listRows;
-        snprintf(line, sizeof(line), "routes: %d  (%d-%d)",
+        snprintf(line, sizeof(line), Tr("routes: %d  (%d-%d)"),
                  g_PathUiNameCount, (shown > 0) ? g_PathUiFileScroll + 1 : 0, g_PathUiFileScroll + shown);
     }
     DrawText(g.listX0, g.py + S(34.0f), dimCol, line);
     {
         const int shown = (g_SpritePathCount < g.ptRows) ? g_SpritePathCount : g.ptRows;
-        snprintf(line, sizeof(line), "points: %d/%d  (%d-%d)",
+        snprintf(line, sizeof(line), Tr("points: %d/%d  (%d-%d)"),
                  g_SpritePathCount, kSpritePathMax, (shown > 0) ? g_PathUiScroll + 1 : 0, g_PathUiScroll + shown);
     }
     DrawText(g.ptX0, g.py + S(34.0f), dimCol, line);
@@ -741,18 +741,18 @@ void DrawPathEditor() {
     DrawRect(g.nameX0, g.nameY0, g.nameX1, g.nameY1,
              g_PathUiEditOn ? UiWithAlpha(g_Pal.hover, 190) : UiWithAlpha(g_Pal.inputBg, 240));
     DrawRect(g.nameX0, g.nameY0, g.nameX0 + 2, g.nameY1, g_PathUiEditOn ? accent : g_Pal.idleBd);
-    snprintf(line, sizeof(line), "save as: %s", PathUiNameText());
+    snprintf(line, sizeof(line), Tr("save as: %s"), PathUiNameText());
     const int nbX = g.nameX0 + S(8.0f);
     const int nbY = g.nameY0 + (S(24.0f) - tall) / 2;
     DrawText(nbX, nbY, textCol, line);
     if (g_PathUiEditOn) {
         // 光标画成竖条并按 530 ms 闪 —— 不能用 "_"(玩家 m03255: 与真的下划线分不清)
         if ((GetTickCount64() / 530) % 2 == 0) {
-            const int nbW = TextWidthFont(line, tall);
+            const int nbW = MeasureUiText(line, tall);
             DrawRect(nbX + nbW + S(1.0f), nbY, nbX + nbW + S(3.0f), nbY + tall, textCol);
         }
     } else {
-        const int nbW = TextWidthFont(line, tall);
+        const int nbW = MeasureUiText(line, tall);
         DrawText(nbX + nbW + S(6.0f), nbY, dimCol, "(click to type, Enter to confirm)");
     }
     if (g_PathUiMsg[0] && GetTickCount() - g_PathUiMsgTick < 4000u) {

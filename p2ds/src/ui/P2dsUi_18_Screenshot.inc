@@ -126,6 +126,9 @@ bool RequestScreenshot(const char* name) {
     snprintf(g_ScreenshotDst, sizeof(g_ScreenshotDst), "%s\\%s.%s", dstDir, unique, ext);
     snprintf(g_LastShotName, sizeof(g_LastShotName), "%s.%s", unique, ext);   // 供 FileAgent/按钮回传
     g_ScreenshotPending = true;
+    // 第两百轮(玩家 m04141): 从这里就藏起自绘 UI —— 不只是 Snap/autoplay 那两条路,
+    // 模型自己发的 <<C:p2ds_screenshot>> 也在这条路上, 否则思考窗口会被截进画面.
+    g_HideUiForShot = true;
     g_ScreenshotStartTick = GetTickCount64();
     g_ScreenshotLast[0] = 0;
 
@@ -393,10 +396,15 @@ void PollSnapPendingSend() {
 // 等下一帧, 直到超时保护兜底.
 void PollPendingScreenshot() {
     if (!g_ScreenshotPending) return;
+    // 兜底: 引擎正常一两帧就写完, 过了 1.2 s 还没落盘就别再压着自绘 UI —— 画面在发命令那一刻
+    // 就已经定了, 之后清标志不影响截图内容; 真正的失败由下面的超时分支收尾.
+    if (g_HideUiForShot && GetTickCount64() - g_ScreenshotStartTick > 1200) g_HideUiForShot = false;
     if (GetFileAttributesA(g_ScreenshotSrc) != INVALID_FILE_ATTRIBUTES) {
         if (MoveFileA(g_ScreenshotSrc, g_ScreenshotDst)) {
             snprintf(g_ScreenshotLast, sizeof(g_ScreenshotLast), "%s", g_ScreenshotDst);
             ConsoleMsg("P2DS: screenshot saved: %s\n", g_ScreenshotDst);
+            // 第百九十四轮: 截图落盘之后翻一次堆(崩前 40 秒正有 p2ds_screenshot 在 paint 线程跑)
+            p2dsheap::CheckStage("screenshot saved");
             g_ScreenshotPending = false;
             g_HideUiForShot = false;   // 截图完成: 恢复自绘 UI(2026-08-23)
             // 2026-08-24 autoplay: 静止观察触发的截图完成后, 发系统消息给 AI,
@@ -459,7 +467,7 @@ void PollPendingScreenshot() {
                     p2dmeta::BuildLocalMeta(metaShot, sizeof(metaShot));
                     ConsoleMsg("P2DS: autoplay: shot meta: %s\n", metaShot);
                 }
-                AskDeepSeek(msg, g_ScreenshotDst);
+                AskDeepSeek(msg, g_ScreenshotDst, true);   // 第百八十九轮: 窗口满时改发整理笔记
             }
         } else {
             DWORD err = GetLastError();

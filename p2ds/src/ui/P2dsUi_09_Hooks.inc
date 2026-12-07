@@ -29,7 +29,19 @@ void __fastcall Hooked_PaintTraverse(void* thisptr, void* /*edx*/,
     // 回复轮询挂在无条件路径保证不饿死(PollChat 幂等, 与 GameFrame/Paint 路径多路轮询安全).
     StatsTick();
     ++g_StatTraverseHits;
+    // 第两百零八轮: 告诉 PollChat 这次是从绘制钩子进来的 —— 含 <<CMD:>> 的回复要留给
+    // 服务器帧那条路径(shell 命令在调用线程同步等最长 15 秒, 在这条栈上会整机卡住).
+    g_PollInPaint = true;
     PollChat();
+    g_PollInPaint = false;
+    // 第百九十四轮: 每个绘制帧的边界先记下"上一帧还是好的".
+    // 第两百零八轮: 整堆校验压到 10 秒一次 —— HeapValidate 全程持堆锁, 每帧翻一满是真卡顿.
+    static ULONGLONG s_LastPaintHeapCheck = 0;
+    const ULONGLONG nowHeapCheck = GetTickCount64();
+    if (nowHeapCheck - s_LastPaintHeapCheck >= 10000) {
+        s_LastPaintHeapCheck = nowHeapCheck;
+        p2dsheap::CheckStage("paint frame");
+    }
 
     // 场景判定(与绘制门控一致): 主菜单 / 暂停 / 游玩.
     // 暂停用 IsPauseActive()(simulating + 暂停面板出现双信号), 见函数注释.
@@ -167,7 +179,13 @@ void __fastcall Hooked_PaintTraverse(void* thisptr, void* /*edx*/,
 //   - 插件重装(引擎每次换场景都会重新加载我们, 见 UI init 日志计数)
 // 这段时间玩家看到的是载入画面/黑屏, 不画零代价; 过了就照常.
 // ============================================================================
-const DWORD kUiRebuildHoldMs = 3000;
+// 第百九十三轮: 时长改成可调(p2ds_ui_hold). 默认 1500 —— 3000 是第百二十九轮的定案值,
+// 玩家 m02886 实机试过 1500(HUD/暂停/控制台都正常)后要求"按最合适的来"; 任何机器上
+// 出现 HUD 异常就 p2ds_ui_hold 3000 回定案值.
+// 按住期的记账(只用于恢复时打一行日志 + 诊断).
+const char* s_HoldWhy    = "";
+DWORD       s_HoldStart  = 0;
+bool        s_HoldLogged = false;
 
 // 第百三十六轮(2026-11-29 玩家实测: UI 画几帧后整局不画, 开控制台偶尔闪一下):
 // 唯一能解释"永久"的是括号抛过一次异常后 g_BracketFailed 把重解析一棒子打死
@@ -176,12 +194,38 @@ const DWORD kUiRebuildHoldMs = 3000;
 const DWORD kUiBracketRetryMs   = 5000;
 const int   kUiBracketMaxFaults = 3;
 
-void UiHoldDrawing(const char* why, DWORD ms = kUiRebuildHoldMs) {
-    g_UiHoldUntil = GetTickCount() + ms;
+// ms = 0 用 g_UiRebuildHoldMs; awaitState = true 表示除了时长, 还要等 SetGameState
+// 报出场景切换(插件重装那一次). 上限仍然生效, 免得某个场景下永远画不出来.
+void UiHoldDrawing(const char* why, DWORD ms = 0, bool awaitState = false) {
+    if (ms == 0) ms = g_UiRebuildHoldMs;
+    // 不许把正在生效的按住缩短: 场景切换那 3 秒不能被紧接着的一次插件重装(1 秒)顶掉
+    if (g_UiHoldUntil != 0 && g_UiHoldUntil > GetTickCount() + ms) return;
+    s_HoldWhy      = why ? why : "";
+    s_HoldStart    = GetTickCount();
+    s_HoldLogged   = false;
+    // 名义时长用 ms; 等场景切换时放宽到 ms 与 2 秒里较大的那个(有上限才不会永远画不出来)
+    DWORD awaitCap = ms > 2000 ? ms : 2000;
+    g_UiHoldUntil      = s_HoldStart + ms;
+    g_UiHoldHardUntil  = s_HoldStart + (awaitState ? awaitCap : ms);
+    g_UiHoldAwaitState = awaitState;
 }
 
 bool UiDrawingHeld() {
-    return g_UiHoldUntil != 0 && GetTickCount() < g_UiHoldUntil;
+    if (g_UiHoldUntil == 0) return false;
+    const DWORD now = GetTickCount();
+    if (now < g_UiHoldUntil) return true;
+    // 还在等 SetGameState 报出场景切换(插件重装那一次): 继续按住, 到上限为止
+    if (g_UiHoldAwaitState && now < g_UiHoldHardUntil) return true;
+    const DWORD heldMs = now - s_HoldStart;
+    g_UiHoldUntil      = 0;   // 到期即释放, 下一次打点重新置位
+    g_UiHoldHardUntil  = 0;
+    g_UiHoldAwaitState = false;
+    if (!s_HoldLogged) {
+        s_HoldLogged = true;
+        ConsoleMsg("P2DS: ui: drawing resumed after %.1f s (was holding: %s)\n",
+                   static_cast<double>(heldMs) / 1000.0, s_HoldWhy);
+    }
+    return false;
 }
 
 bool DrawSpritesUnderEngineUi(int mode) {
@@ -189,6 +233,14 @@ bool DrawSpritesUnderEngineUi(int mode) {
     if (g_SpriteLayer <= 0 || !g_Surface) return false;
     if ((mode & ~PAINT_MODE_VALID_MASK) != 0) return false;   // 模式越界 = 槽位不是 Paint
     if (g_PaintHookBad || !PaintPathActive()) return false;
+    // 第百六十二轮第六批(玩家 m02853 "精灵在1模式还是会遮挡准星"):
+    // 以前只允许 PAINT_UIPANELS, 于是**关卡里(INGAMEPANELS)这条路根本不走**, 精灵只能由
+    // UiFrameTick 末尾补画一笔 —— 那一笔在引擎 HUD 之后, 所以准星被压住了.
+    // 现在两个阶段都在这儿画: 关卡里在引擎画 HUD 之前贴, 准星/血量自然压着它.
+    // 玩家 m03090 实测(改成"关卡里在 HUD 之前画"之后): 离远了贴图消失、离近了只有正对才看得见、
+    // 左上角还多出一个正方形贴图 —— 说明 HUD 那一拍的屏幕坐标系与我们自己的那一拍不是同一个
+    // (引擎在那里用的是 hudViewSetup 的视口, 不是整屏). 所以回到 UIPANELS 那一拍: 精灵压在 HUD
+    // 之上(准星会被压住, 这一条改由"我们自己画一个准星"来解决, 见 §2.59).
     if ((mode & PAINT_UIPANELS) == 0) return false;
     // 没有括号就不在这里画: 2D 批冲不掉, 反而可能留在批里串到别的画面;
     // 交给 UiFrameTick 画(那是画在上面, 但至少看得见).
@@ -206,6 +258,8 @@ bool DrawSpritesUnderEngineUi(int mode) {
         return false;
     }
     g_SpriteDrawnThisPass = true;
+    g_SpriteDrawSrc = (mode & PAINT_INGAMEPANELS) ? 2 : 1;
+    g_SpriteDrawnAt = GetTickCount64();
     static bool s_LayerWarned = false;
     if (!s_LayerWarned) {
         s_LayerWarned = true;
@@ -242,16 +296,18 @@ void __fastcall Hooked_EngineVGuiPaint(void* thisptr, void* /*edx*/, int mode) {
             ConsoleMsg("P2DS: crash box re-armed (another plugin had taken over the crash filter)\n");
         }
     }
-    // 第七十一轮: 命令队列的兜底 —— 主菜单/暂停时服务器帧不走, 排队超过 5 秒
-    // 还没被 GameFrame 取走的命令由这里代跑(换关类命令仍然只走服务器帧, 见
-    // FileAgent.cpp: DoExec 把非 p2ds_ 命令一律入队).
+    // 第七十一轮: 命令队列的兜底 —— 主菜单时服务器帧根本不走, GameFrame 取不到的命令
+    // 由这里代跑(换关类命令不就地执行, 交给引擎命令缓冲区, 见 FileAgent.cpp).
+    // 第两百二十轮之三(玩家 m08835「发命令要等上几秒」): 原来每 64 个绘制帧才来一次
+    // (60fps 下约 1 秒), 排队时等于又加一秒延迟 —— 现在队列里有东西就每帧来拿.
     {
         static unsigned int s_DrainTick = 0;
-        if ((++s_DrainTick & 63u) == 0u) {
+        if (p2dsagent::PendingConsoleCmdCount() > 0 || (++s_DrainTick & 63u) == 0u) {
             const int ran = p2dsagent::DrainConsoleCmds(1, true);
             if (ran > 0) {
-                ConsoleMsg("P2DS: WARNING: queued cmd executed from the paint hook "
-                           "(server frame did not pick it up within 5s)\n");
+                ConsoleMsg("P2DS: WARNING: queued cmd handled from the paint hook "
+                           "(the server frame was idle; level changes go to the engine "
+                           "command buffer instead of running here)\n");
             }
         }
     }
@@ -259,6 +315,7 @@ void __fastcall Hooked_EngineVGuiPaint(void* thisptr, void* /*edx*/, int mode) {
     // 第百二十四轮: 这一拍到底画没画精灵由下面几条路各自置位; 每拍开头先归零.
     g_SpriteDrawnThisPass = false;
     g_PaintModesSeen |= (mode & PAINT_MODE_VALID_MASK);
+    // 第百七十二轮(玩家 m04086「不留了」): paintmode 3 整档删除, 精灵回到这里画(引擎 UI 之前).
     DrawSpritesUnderEngineUi(mode);
     // 第百二十六轮: 这一段里引擎正在自己遍历面板/画 HUD 与菜单. 我们唯一被允许做的事是"贴一笔",
     // 绝不能在这里创建或上传纹理 —— 那会顶掉 MatSystemSurface 的当前状态, 之后引擎画的界面一直错.
@@ -301,6 +358,8 @@ void __fastcall Hooked_EngineVGuiPaint(void* thisptr, void* /*edx*/, int mode) {
     }
 
     if (!PaintPathActive()) return;          // 验证前/括号未解析/强制面板路径: PaintTraverse 负责绘制
+    // 第百七十一轮(玩家 m04047「UI 会被控制台以及暂停菜单覆盖」): 界面必须等引擎整拍返回之后再画,
+    // 才压得住控制台与暂停菜单 —— 它们不是根面板的子树, 在别的绘制批里单独遍历.
     if (!(mode & PAINT_UIPANELS)) return;    // 只画 UI 面板阶段(每帧只画一次)
 
     // 分辨率变化同样是 UI 重建(整套字体/面板重排): 在这里只看不动 g_ScrW/g_ScrH,
@@ -644,6 +703,14 @@ bool InitFonts() {
         }
     }
 
+    // 第两百零九轮: 中文界面靠 g_ChatFont 的字形链接, 这里把两套字体的行高打出来 ——
+    // 万一中文版行高差太多(界面挤在一起), 看这行就知道差多少.
+    {
+        const int uiTall   = (GetFontTall && g_Font)     ? GetFontTall(g_Surface, g_Font)     : 0;
+        const int chatTall = (GetFontTall && g_ChatFont) ? GetFontTall(g_Surface, g_ChatFont) : 0;
+        ConsoleMsg("P2DS: fonts: ui tall=%d, chat tall=%d, lang=%s (%d; p2ds_lang 0 = English)\n",
+                   uiTall, chatTall, LangName(g_Lang), g_Lang);
+    }
     // (2026-08-19 已放弃: 曾用 SEH 探测 CreateFont/SetFontGlyphSet 动态建"微软雅黑"字体,
     // 但探测导致游戏崩溃——错误索引的调用污染了引擎字体管理器。中文渲染在进程内无解,
     // 浮层中文只能留给外部 overlay 方案; 当前请用英文系统提示词, 浮层渲染英文完全正常.)

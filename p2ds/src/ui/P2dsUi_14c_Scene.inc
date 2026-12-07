@@ -536,6 +536,120 @@ void SceneTickInner(bool simulating) {
     ScenePumpPending(now);
 }
 
+// ---- 世界里的区域线框(第百六十一轮) ---------------------------------------
+// 情境的 zone 是"两个角点决定的立方体", 但玩家在游戏里看不见它 —— 只能靠坐标想.
+// 这里用与精灵同一套引擎投影, 把 12 条边画出来: 进区(enter)用青色, 出区(exit)用橙色,
+// 两种都有的用白色; 关掉的情境画淡一半. 投影失败的那一条整块不画(不拼凑、不猜).
+bool g_SceneZonesOn   = false;   // 开发者用的线框开关: 默认关, 只有显式 p2ds_scene_zones 1 才画(玩家 m04394)
+int  g_SceneZoneDrawn = 0;       // 上一帧画了几个盒子(诊断/状态页用)
+
+void DrawSceneZones() {
+    // 第百七十七轮(玩家 m04394「我希望这个默认关闭 只有有需要的开发者再打开」): 只认显式开关.
+    // 以前情境面板一开就自己画(编辑时不用敲命令), 但那样普通玩家只要碰过面板就会看到线框;
+    // 现在编辑的人自己敲 p2ds_scene_zones 1.
+    if (!g_SceneZonesOn) return;
+    if (!g_InLevel || !g_Surface || !DrawLine) return;
+    if (g_ScrW <= 0 || g_ScrH <= 0) return;
+    const int saveHold = g_SpriteEngHoldIdx;   // 借用精灵的"上次成功值"槽位, 画完还回去
+    int drawn = 0;
+    for (int i = 0; i < g_SceneCount; ++i) {
+        SceneDef& d = g_Scenes[i];
+        if (d.zoneSet != 3) continue;          // 只有两个角点都记了才有盒子
+        // 角点编号: bit0 = x(A/B), bit1 = y, bit2 = z. 8 = 两个角点撑开的 8 个顶点.
+        float wx[8], wy[8], wz[8];
+        for (int c = 0; c < 8; ++c) {
+            wx[c] = (c & 1) ? d.zoneB[0] : d.zoneA[0];
+            wy[c] = (c & 2) ? d.zoneB[1] : d.zoneA[1];
+            wz[c] = (c & 4) ? d.zoneB[2] : d.zoneA[2];
+        }
+        float sx[8], sy[8];
+        bool ok = true;
+        g_SpriteEngHoldIdx = 0;
+        for (int c = 0; c < 8; ++c) {
+            const float wp[3] = { wx[c], wy[c], wz[c] };
+            if (!SpriteEngScreenPos(wp, &sx[c], &sy[c])) { ok = false; break; }
+        }
+        if (!ok) continue;                     // 有一个顶点投影不出来: 这条盒子这一帧不画
+        bool hasEnter = false, hasExit = false;
+        for (int k = 0; k < d.condCount; ++k) {
+            const SceneCond& c = d.conds[k];
+            if (c.kind != SC_ZONE) continue;
+            if (c.edge == 1) hasExit = true; else hasEnter = true;
+        }
+        int r = 255, g = 255, b = 255;
+        if (hasEnter && !hasExit) { r = 90;  g = 220; b = 255; }
+        if (hasExit && !hasEnter) { r = 255; g = 190; b = 90;  }
+        // 玩家此刻是不是正好站在这条盒子里(与条件求值用的是同一套判据)
+        bool insideNow = false;
+        {
+            float px = 0.0f, py = 0.0f, pz = 0.0f;
+            float mn[3], mx[3];
+            if (p2dmeta::GetLocalPos(&px, &py, &pz) && SceneZonePoints(d, mn, mx)) {
+                insideNow = (px >= mn[0] && px <= mx[0] && py >= mn[1] && py <= mx[1] &&
+                             pz >= mn[2] && pz <= mx[2]);
+            }
+        }
+        const int a = insideNow ? 255 : (d.enabled ? 205 : 90);
+        const Color clr = UiRgb(r, g, b, a);
+        // 第百七十六轮自查(玩家 m04325「名字显示有点小缺点 先自查看看」): 这个函数原来一次 DrawSetColor 都没有 ——
+        // DrawLine 是裸虚表调用, 颜色取「上一次设的值」, 于是 12 条边与两个小十字画的是上一个画面元素留下的颜色,
+        // d.enabled 的 90 变暗也从来没生效过. 边框色必须在这里显式设一次.
+        DrawSetColor(g_Surface, r, g, b, a);
+        // 12 条边: 底面 4 + 顶面 4 + 立柱 4
+        static const int kEdges[12][2] = {
+            {0,1},{1,3},{3,2},{2,0},
+            {4,5},{5,7},{7,6},{6,4},
+            {0,4},{1,5},{2,6},{3,7},
+        };
+        for (int e = 0; e < 12; ++e) {
+            const int a0 = kEdges[e][0], a1 = kEdges[e][1];
+            DrawLine(g_Surface, (int)sx[a0], (int)sy[a0], (int)sx[a1], (int)sy[a1]);
+        }
+        // 名字挂在顶面靠左的那个角上方
+        int top = 4;
+        float topY = sy[4];
+        for (int c = 5; c < 8; ++c) { if (sy[c] < topY) { topY = sy[c]; top = c; } }
+        // 两个角点各一个小十字: 记点的时候能看见自己到底记在哪
+        for (int k = 0; k < 2; ++k) {
+            const float wp[3] = { (k == 0) ? d.zoneA[0] : d.zoneB[0],
+                                  (k == 0) ? d.zoneA[1] : d.zoneB[1],
+                                  (k == 0) ? d.zoneA[2] : d.zoneB[2] };
+            float cx = 0.0f, cy = 0.0f;
+            if (!SpriteEngScreenPos(wp, &cx, &cy)) continue;
+            DrawLine(g_Surface, (int)cx - S(7.0f), (int)cy, (int)cx + S(7.0f), (int)cy);
+            DrawLine(g_Surface, (int)cx, (int)cy - S(7.0f), (int)cx, (int)cy + S(7.0f));
+        }
+        char label[96];
+        if (d.maxTriggers > 0) {
+            snprintf(label, sizeof(label), "%s  %d/%d", d.name, g_SceneRt[i].fired, d.maxTriggers);
+        } else {
+            snprintf(label, sizeof(label), "%s", d.name);
+        }
+        // 玩家 m04325 选「只收名字, 框留着」: 暂停菜单/游戏 UI 盖在上面时, 框继续当参照, 字收起来.
+        // 控制台没有独立信号(要另验证引擎槽位), 先按暂停/游戏 UI 这两条已知安全的判据收.
+        const bool nameHidden = IsPauseActive() || CoopMenuOpenNow();
+        // 名字: 原来只画一层, 亮墙前读不清; 顶角跑到屏幕边上时直接被裁掉一半.
+        // 现在按当前字体量宽度 -> 往屏幕里夹 -> 先垫一层暗色再画本体.
+        const int lh = (g_FontBaseTall > 0) ? g_FontBaseTall : 16;
+        const int padEdge = (int)S(4.0f);
+        int lx = (int)sx[top] + padEdge;
+        int ly = (int)sy[top] - lh - (int)S(2.0f);
+        const int lw = (g_Font && g_Surface) ? MeasureUiText(label, lh) : 0;
+        if (ly < padEdge) ly = (int)sy[top] + (int)S(3.0f);          // 顶角已经在屏幕上方: 改挂在它下边
+        if (lw > 0 && lx + lw > g_ScrW - padEdge) lx = g_ScrW - padEdge - lw;
+        if (lx < padEdge) lx = padEdge;
+        if (ly + lh > g_ScrH - padEdge) ly = g_ScrH - padEdge - lh;
+        if (!nameHidden) {
+            DrawText(lx + 1, ly + 1, UiRgb(0, 0, 0, 200), label);
+            DrawText(lx, ly, insideNow ? UiRgb(140, 255, 160, 255) : clr, label);
+        }
+        ++drawn;
+    }
+    g_SpriteEngHoldIdx = saveHold;
+    g_SceneZoneDrawn = drawn;
+    DrawSetColor(g_Surface, 255, 255, 255, 255);   // 复位: 下一笔照旧从白色开始
+}
+
 // ---- 命令 ------------------------------------------------------------------
 
 void ScenePrintOne(int si) {
@@ -948,6 +1062,21 @@ void CmdScenePanel(const CCommand& args) {
     ScenePanelToggle();
 }
 
+void CmdSceneZones(const CCommand& args) {
+    if (args.ArgC() >= 2) g_SceneZonesOn = (atoi(args.Arg(1)) != 0);
+    else                  g_SceneZonesOn = !g_SceneZonesOn;
+    int boxes = 0;
+    for (int i = 0; i < g_SceneCount; ++i) {
+        if (g_Scenes[i].zoneSet == 3) ++boxes;
+    }
+    if (g_SceneZonesOn) {
+        ConsoleMsg("P2DS: scene: zone boxes ON - %d box(es) on this map. "
+                   "Run p2ds_scene_zones 0 to hide them (developer helper, default off).\n", boxes);
+    } else {
+        ConsoleMsg("P2DS: scene: zone boxes OFF\n");
+    }
+}
+
 struct SceneCmdDef {
     const char*        name;
     FnCommandCallback  fn;
@@ -971,6 +1100,7 @@ SceneCmdDef g_SceneCmds[] = {
     { "p2ds_scene_save", &CmdSceneSave, "p2ds_scene_save - write this map's scenes to p2ds_content\\scenes\\<map>.p2sc", nullptr },
     { "p2ds_scene_load", &CmdSceneLoad, "p2ds_scene_load - read that file back (done automatically on map change too)", nullptr },
     { "p2ds_scene_pin",  &CmdScenePin,  "p2ds_scene_pin [name] - remember the sprite's current position for this map, and put it back there once every time the map loads", nullptr },
+    { "p2ds_scene_zones", &CmdSceneZones, "p2ds_scene_zones [0|1] - developer helper, default off: draw every zone box in the world", nullptr },
 };
 
 const int g_SceneCmdCount = (int)(sizeof(g_SceneCmds) / sizeof(g_SceneCmds[0]));

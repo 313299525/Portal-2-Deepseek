@@ -21,6 +21,12 @@ namespace p2dsvtf {
 bool LoadMip0Rgba(const char* vtfPath, unsigned char** outRgba, int* outW, int* outH,
                   char* err, size_t errCap);
 
+// 同一件事, 但图不是文件而是内存里的一整份 vtf(第两百一十一轮: 内嵌贴图从 DLL 资源读出来).
+// 磁盘找得到时仍旧走上面那个文件版; 这里只给"干净安装"兜底.
+bool LoadMip0RgbaFromMemory(const unsigned char* vtfData, size_t vtfSize,
+                            unsigned char** outRgba, int* outW, int* outH,
+                            char* err, size_t errCap);
+
 // 只读头部(诊断用): 尺寸 / 格式 / mip 数 / 版本. 成功返回 true.
 bool ReadInfo(const char* vtfPath, int* w, int* h, int* format, int* mips,
               int* verMajor, int* verMinor, int* mip0Bytes, char* err, size_t errCap);

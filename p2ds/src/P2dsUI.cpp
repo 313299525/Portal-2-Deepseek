@@ -56,6 +56,7 @@
 #include "P2dsIconData.hpp"
 #include "P2dsPromptData.hpp"
 #include "P2dsLevelData.hpp"
+#include "P2dsSpriteData.hpp"
 #include "ConCmd.hpp"
 #include "Console.hpp"
 #include "P2dsNet.hpp"
@@ -66,6 +67,9 @@
 #include "PlayerMeta.hpp"
 #include "P2dsCrash.hpp"
 #include "P2dsUnlock.hpp"
+#include "P2dsGel.hpp"
+#include "P2dsHeap.hpp"
+#include "P2dsRules.hpp"
 #include "P2dsVtf.hpp"
 #include "Version.hpp"
 
@@ -94,6 +98,10 @@ namespace {
 // ---- 02 Utils ----
 // 小工具: 字符串/像素/颜色/时间/日志等无状态辅助函数.
 #include "ui/P2dsUi_02_Utils.inc"
+
+// ---- 02b Lang ----
+// 界面语言: Tr() 把屏幕上的英文换成当前语言(p2ds_lang 0 = English / 1 = 中文(默认) / 2 日本語 / 3 Русский 预留), UiFont() 给出该用的字体.
+#include "ui/P2dsUi_02b_Lang.inc"
 
 // ---- 03 Scale ----
 // 缩放与版面: PickUiScale, S() 缩放系数, 字号选择, 分辨率变化响应.
@@ -152,6 +160,12 @@ namespace {
 #include "ui/P2dsUi_14b_PathEditor.inc"
 #include "ui/P2dsUi_14c_Scene.inc"
 #include "ui/P2dsUi_14d_ScenePanel.inc"
+#include "ui/P2dsUi_14e_CrosshairPanel.inc"
+// 第百七十八轮(玩家 m04421): p2ds_ent —— 实体数据探针(坐标/角度/flags/碰撞组)
+#include "ui/P2dsUi_14f_EntityProbe.inc"
+// 第两百二十四轮: 土豆枪的嘴部光 —— 材质代理 LightedMouth 只认 CMouthInfo.mouthopen,
+// 这里让那个字节跟着 AI 的正文走(取 GetMouth 的槽位按形状认, 见模块头注释).
+#include "ui/P2dsUi_14g_Potato.inc"
 
 // ---- 15 Hud ----
 // 自动游玩进度 HUD(DrawAutoHud)与其它屏幕顶部/底部提示.
@@ -172,6 +186,10 @@ namespace {
 // ---- 19 ConVars ----
 // cvar 注册链与回调: 创建/SetVarString/On*Changed 归一化.
 #include "ui/P2dsUi_19_ConVars.inc"
+
+// ---- 19b Load guard ----
+// 第两百二十轮之八: 把引擎 load 命令的回调换成我们的包装, 读档前还原凝胶补丁.
+#include "ui/P2dsUi_19b_LoadGuard.inc"
 
 } // namespace
 

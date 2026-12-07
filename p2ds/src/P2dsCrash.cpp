@@ -79,6 +79,10 @@ HANDLE s_BeatStop   = nullptr;
 
 void WriteNotesFile();   // 第七十一轮: 心跳线程要用, 定义在本文件后半段
 
+// 第两百一十八轮: 退出期诊断模式(见 P2dsCrash.hpp 的 SetPinMode). 钉住之后模块不会真的卸载,
+// Shutdown() 因此可以故意保留三层处理器, 去抓"插件卸载之后"的崩溃.
+bool s_Pin = false;
+
 bool LastRunWasClean() {
     char path[MAX_PATH];
     snprintf(path, sizeof(path), "%s\\box.txt", s_Dir);
@@ -223,9 +227,11 @@ bool IsFatalCode(DWORD code) {
 }
 
 // C++ runtime 的 std::bad_alloc / 纯虚调用等常被映射成这两个, 一并认.
+// 第两百一十八轮(玩家 m08532「以免崩溃时无法定位」): 堆破坏 0xC0000374 也留 minidump ——
+// 这类崩溃只写文本报告时, 事后只能靠面包屑猜, 而它正是本项目历史上最常见的一种.
 bool IsDumpWorthy(DWORD code) {
     return code == EXCEPTION_ACCESS_VIOLATION || code == EXCEPTION_STACK_OVERFLOW ||
-           code == 0xC0000409;
+           code == 0xC0000374 || code == 0xC0000409;
 }
 
 // 同一异常码只在第一次机会里写一份报告(避免一个循环里刷出几百个文件).
@@ -467,8 +473,32 @@ void Install(const char* contentDir) {
     BeatStart();
 }
 
+void SetPinMode(bool on) {
+    s_Pin = on;
+    if (!on) return;
+    HMODULE pinned = nullptr;
+    if (GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_PIN | GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
+                           reinterpret_cast<LPCSTR>(&s_Pin), &pinned)) {
+        Note("pin mode on: this DLL stays mapped after unload (restart the game to undo)");
+        Mark("pin mode on: module %p pinned, crash handlers stay armed after unload", (void*)pinned);
+    } else {
+        Note("pin mode: GetModuleHandleExA failed (%lu) - the module is not pinned", GetLastError());
+    }
+}
+
+bool PinMode() {
+    return s_Pin;
+}
+
 void Shutdown() {
     BeatStopIt();
+    if (s_Pin) {
+        // 第两百一十八轮: 诊断模式 —— 模块被钉住, 处理器代码不会消失, 所以这里故意不收回.
+        // 引擎关窗 / 写 cfg / 清 cvar 期间的崩溃才有机会被写成带模块名的报告.
+        Note("crash box kept armed for exit (pin mode)");
+        Mark("kept armed (pin mode): handlers stay valid because the DLL is pinned");
+        return;
+    }
     if (s_VehHandle) {
         RemoveVectoredExceptionHandler(s_VehHandle);
         s_VehHandle = nullptr;

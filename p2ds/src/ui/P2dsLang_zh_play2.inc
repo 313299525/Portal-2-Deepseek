@@ -1,0 +1,18 @@
+﻿// 第两百一十轮: 界面中文化第二批 —— 15_Hud / 16_ChatFlow / 17_AutoPlay / 20_Public / 12_ChatInput / 11_HudChat / 03_Scale 里屏幕上的字.
+// 一行一句: 英文原样(逐字节) + 中文; 表里没有的英文照原样显示, 控制台/日志/提示词不进这张表.
+    { { "You: ", "你: " } },
+    { { "Press a key...", "请按键…" } },
+    { { "Click to bind", "点击绑定" } },
+    { { "%s (hold)", "%s (按住)" } },
+    { { "Cancel", "取消" } },
+    { { "voice input is off (p2ds_asr 0)", "语音输入已关闭(p2ds_asr 0)" } },
+    { { "no API key set", "还没有设置密钥" } },
+    { { "still busy with the previous clip", "上一段还在处理" } },
+    { { "cannot start recording", "无法开始录音" } },
+    { { "empty text - nothing recognized", "识别结果为空(什么都没听到)" } },
+    { { "put in the input box (truncated to fit)", "已放进输入框(太长, 已截断)" } },
+    { { "put in the input box (p2ds_asr_send 0)", "已放进输入框(p2ds_asr_send 0)" } },
+    { { "AI is answering - text kept in the input box, press Enter", "AI 正在回答 —— 文字留在输入框, 按回车发送" } },
+    { { "sent as an interjection", "已作为插话发送" } },
+    { { "sent as a question (truncated to fit)", "已作为提问发送(太长, 已截断)" } },
+    { { "sent as a question", "已作为提问发送" } },

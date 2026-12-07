@@ -676,7 +676,7 @@ void DrawScenePanel() {
     if (!g_Surface) return;
     SceneUiBuildWidgets();
     const SceneUiGeom& g = g_SceneUiGeom;
-    int tall = (GetFontTall && g_Font) ? GetFontTall(g_Surface, g_Font) : S(15.0f);
+    int tall = (GetFontTall && UiFont()) ? GetFontTall(g_Surface, UiFont()) : S(15.0f);
     if (tall <= 0) tall = S(15.0f);
     const Color textCol  = UiRgb(232, 236, 242, 240);
     const Color dimCol   = UiRgb(150, 160, 172, 220);
@@ -692,15 +692,15 @@ void DrawScenePanel() {
     DrawRect(g.px, g.py, g.px + g.pw, g.py + 1, accent);
 
     char line[320];
-    snprintf(line, sizeof(line), "p2ds_scene - scene editor");
+    snprintf(line, sizeof(line), Tr("p2ds_scene - scene editor"));
     DrawText(g.px + S(12.0f), g.py + S(5.0f), textCol, line);
-    snprintf(line, sizeof(line), "%s   %d scene(s)%s",
-             g_SceneMap[0] ? g_SceneMap : "(no map)",
+    snprintf(line, sizeof(line), Tr("%s   %d scene(s)%s"),
+             g_SceneMap[0] ? g_SceneMap : Tr("(no map)"),
              g_SceneCount,
-             g_SceneDirty ? "   * unsaved *" : "");
+             g_SceneDirty ? Tr("   * unsaved *") : "");
     DrawText(g.px + S(230.0f), g.py + S(5.0f), g_SceneDirty ? UiRgb(255, 208, 120, 240) : accent, line);
 
-    snprintf(line, sizeof(line), "scenes   %d/%d", g_SceneCount, kSceneMax);
+    snprintf(line, sizeof(line), Tr("scenes   %d/%d"), g_SceneCount, kSceneMax);
     DrawText(g.listX0, g.py + S(34.0f), dimCol, line);
     DrawRect(g.listX0, g.listY0, g.listX1, g.listY1, fieldBg);
     for (int i = 0; i < g_SceneUiRowCount; ++i) {
@@ -732,43 +732,43 @@ void DrawScenePanel() {
         const SceneRuntime& rt = g_SceneRt[g_SceneUiSel];
         const int detBottom = g.btn1Y - S(10.0f);
         int y = g.detY0;
-        snprintf(line, sizeof(line), "%s   mode %s   fired %d/%d   refire %d ms   delay %d ms",
-                 d.name, d.mode ? "any" : "all", rt.fired,
+        snprintf(line, sizeof(line), Tr("%s   mode %s   fired %d/%d   refire %d ms   delay %d ms"),
+                 d.name, d.mode ? Tr("any") : Tr("all"), rt.fired,
                  d.maxTriggers > 0 ? d.maxTriggers : -1, d.refireMs, d.delayMs);
         DrawText(g.detX0, y, textCol, line);
         y += S(20.0f);
         if ((d.zoneSet & 3) == 3) {
-            snprintf(line, sizeof(line), "box (%.0f %.0f %.0f) .. (%.0f %.0f %.0f)",
+            snprintf(line, sizeof(line), Tr("box (%.0f %.0f %.0f) .. (%.0f %.0f %.0f)"),
                      d.zoneA[0], d.zoneA[1], d.zoneA[2], d.zoneB[0], d.zoneB[1], d.zoneB[2]);
         } else {
-            snprintf(line, sizeof(line), "box not set - stand at a corner and press Mark A / Mark B");
+            snprintf(line, sizeof(line), Tr("box not set - stand at a corner and press Mark A / Mark B"));
         }
         DrawText(g.detX0, y, dimCol, line);
         y += S(20.0f);
         if (rt.lastError[0]) {
-            snprintf(line, sizeof(line), "last error: %s", rt.lastError);
+            snprintf(line, sizeof(line), Tr("last error: %s"), rt.lastError);
             DrawText(g.detX0, y, UiRgb(255, 168, 168, 240), line);
         }
 
         const int midX = g.detX0 + (g.detX1 - g.detX0) / 2;
         int cy = y + S(22.0f);
-        snprintf(line, sizeof(line), "conditions   %d/%d", d.condCount, kSceneCondMax);
+        snprintf(line, sizeof(line), Tr("conditions   %d/%d"), d.condCount, kSceneCondMax);
         DrawText(g.detX0, cy, dimCol, line);
         cy += S(18.0f);
         for (int i = 0; i < d.condCount; ++i) {
             const SceneCond& c = d.conds[i];
             if (c.kind == SC_ZONE) {
-                snprintf(line, sizeof(line), "  zone %s", c.edge ? "exit" : "enter");
+                snprintf(line, sizeof(line), Tr("  zone %s"), c.edge ? Tr("exit") : Tr("enter"));
             } else if (c.kind == SC_MAP) {
-                snprintf(line, sizeof(line), "  map %s", c.map);
+                snprintf(line, sizeof(line), Tr("  map %s"), c.map);
             } else if (c.kind == SC_TIMER) {
-                snprintf(line, sizeof(line), "  timer %s %.1f s", c.timerMode ? "every" : "after", c.seconds);
+                snprintf(line, sizeof(line), Tr("  timer %s %.1f s"), c.timerMode ? Tr("every") : Tr("after"), c.seconds);
             } else if (c.kind == SC_LOOK) {
-                if (c.lookSprite) snprintf(line, sizeof(line), "  look at the sprite");
-                else snprintf(line, sizeof(line), "  look yaw %.0f..%.0f", c.yawLo, c.yawHi);
+                if (c.lookSprite) snprintf(line, sizeof(line), Tr("  look at the sprite"));
+                else snprintf(line, sizeof(line), Tr("  look yaw %.0f..%.0f"), c.yawLo, c.yawHi);
             } else if (c.kind == SC_SPEED) {
-                snprintf(line, sizeof(line), "  speed %s %.1f",
-                         c.speedMode == 0 ? "above" : (c.speedMode == 1 ? "below" : "still"), c.value);
+                snprintf(line, sizeof(line), Tr("  speed %s %.1f"),
+                         c.speedMode == 0 ? Tr("above") : (c.speedMode == 1 ? Tr("below") : Tr("still")), c.value);
             } else {
                 snprintf(line, sizeof(line), "  ?");
             }
@@ -778,15 +778,15 @@ void DrawScenePanel() {
         }
 
         int ay = y + S(22.0f);
-        snprintf(line, sizeof(line), "actions   %d/%d", d.actCount, kSceneActMax);
+        snprintf(line, sizeof(line), Tr("actions   %d/%d"), d.actCount, kSceneActMax);
         DrawText(midX + S(8.0f), ay, dimCol, line);
         ay += S(18.0f);
         for (int i = 0; i < d.actCount; ++i) {
             const SceneAction& a = d.acts[i];
-            const char* kind = (a.kind == SA_CMD) ? "cmd" : (a.kind == SA_SPRITE) ? "sprite" :
-                               (a.kind == SA_WARP) ? "warp" : (a.kind == SA_AI) ? "ai" :
-                               (a.kind == SA_HUD) ? "hud" : "walkto";
-            snprintf(line, sizeof(line), "  %s %s%s", kind, a.text, (a.firesMax > 0) ? "  [limited]" : "");
+            const char* kind = (a.kind == SA_CMD) ? Tr("cmd") : (a.kind == SA_SPRITE) ? Tr("sprite") :
+                               (a.kind == SA_WARP) ? Tr("warp") : (a.kind == SA_AI) ? Tr("ai") :
+                               (a.kind == SA_HUD) ? Tr("hud") : Tr("walkto");
+            snprintf(line, sizeof(line), "  %s %s%s", kind, a.text, (a.firesMax > 0) ? Tr("  [limited]") : "");
             if (ay > detBottom) break;
             DrawText(midX + S(12.0f), ay, textCol, line);
             ay += S(16.0f);
@@ -820,7 +820,7 @@ void DrawScenePanel() {
         DrawText(tx, ty, textCol, line);
         // 光标画成竖条并按 530 ms 闪 —— 不能用 "_"(玩家 m03255: 与真的下划线分不清)
         if ((GetTickCount64() / 530) % 2 == 0) {
-            const int cw = TextWidthFont(line, tall);
+            const int cw = MeasureUiText(line, tall);
             DrawRect(tx + cw + S(1.0f), ty, tx + cw + S(3.0f), ty + tall, textCol);
         }
     } else {

@@ -2,6 +2,7 @@
 #include "P2dsNet.hpp"
 #include "Console.hpp"
 #include "P2dsCrash.hpp"
+#include "P2dsHeap.hpp"
 
 #include <winhttp.h>
 
@@ -10,6 +11,7 @@
 #include <cstring>
 #include <process.h>
 #include <wchar.h>
+#include <ctime>
 
 // ============================================================================
 // P2dsNet 实现 -- 运行时 GetProcAddress 获取 WinHTTP(不链接 winhttp.lib),
@@ -200,6 +202,77 @@ volatile LONG g_ChatState = 0;     // 0=空闲 1=请求中 2=成功 3=失败
 char          g_ChatReply[24576] = {0};
 HANDLE        g_ChatThread = nullptr;
 
+// ---- 流式输出(第百九十九轮, 2026-12-03, 玩家要求) ----
+// 官方 chat/completions 的 SSE: 每个事件一行 "data: {json}", 最后是 "data: [DONE]",
+// 服务端空闲时会插入以 ":" 开头的注释行(keep-alive, 不是 JSON, 必须跳过).
+//   delta.content            = 正文增量  -> 直接追加进 g_ChatReply(主线程边流边显示)
+//   delta.reasoning_content  = 思考增量  -> 单独缓冲, 只给"思考窗口"看, 不进历史/不落盘
+// 已发布长度用 Interlocked 写: 主线程只读到这里, 尾部半句它看不到, 也不会撕裂前面的字节.
+char          g_ChatReasoning[24 * 1024] = {0};
+static volatile LONG g_ChatReplyLen     = 0;   // g_ChatReply 已发布字节数
+static volatile LONG g_ChatReasoningLen = 0;   // g_ChatReasoning 已发布字节数
+static volatile LONG g_ChatStreaming    = 0;   // 本次请求 1 = 流式(p2ds_stream)
+// 第两百一十七轮: 本轮回复是否被输出上限截断(finish_reason=length). UI 读一次即清零.
+static volatile LONG g_ReplyTruncated    = 0;
+static volatile LONG g_StreamEnabled    = 1;   // p2ds_stream 开关(0 = 一律非流式)
+static volatile LONG g_StreamRejects    = 0;   // 连续被服务端拒(400/422)的次数
+
+// 追加到流式缓冲(worker 线程唯一写者). 满了就丢前一半再追加 —— 思考可以很长,
+// 我们要的是最近的内容(思考窗口只显示尾部).
+static void StreamAppend(char* buf, volatile LONG* len, size_t cap, const char* src, size_t n) {
+    if (!buf || !len || !src || n == 0 || cap < 64) return;
+    LONG cur = *len;
+    if (cur < 0) cur = 0;
+    if (static_cast<size_t>(cur) + 1 >= cap) {
+        const size_t half = cap / 2;
+        size_t keep = cap - 1 - half;
+        memmove(buf, buf + half, keep);
+        // 第两百零八轮: 丢掉的那一半可能落在汉字中间(留下的首字节是 0x80-0xBF 续字节),
+        // 收尾的 TruncateInvalidUtf8 见到非法首字节会把整条回复清空 —— 前移到合法边界.
+        while (keep > 0 && (static_cast<unsigned char>(buf[keep]) & 0xC0) == 0x80) --keep;
+        cur = static_cast<LONG>(keep);
+        buf[cur] = 0;
+    }
+    size_t room = cap - 1 - static_cast<size_t>(cur);
+    if (n > room) {
+        n = room;
+        // 截断点同样不能落在多字节字符中间(src[n] 是没被复制的那一个字节)
+        while (n > 0 && (static_cast<unsigned char>(src[n]) & 0xC0) == 0x80) --n;
+    }
+    memcpy(buf + cur, src, n);
+    cur += static_cast<LONG>(n);
+    buf[cur] = 0;
+    InterlockedExchange(len, cur);
+}
+
+// 正文流式增量: 连续换行折叠成一个('\n\n' -> '\n'), 与 FinalizeStreamReply 里
+// CollapseRepeatedParagraphs 的口径一致. 不折的话流式期间每个空行都占一行高度,
+// 收尾时被那次折叠抹平 ⇒ 文字"塌"一次; 玩家 m04258/m04315 报的就是这个.
+static void StreamAppendCollapsed(char* buf, volatile LONG* len, size_t cap, const char* src, size_t n) {
+    if (!buf || !len || !src || n == 0 || cap < 64) return;
+    char norm[8192];
+    while (n > 0) {
+        const size_t take = (n < sizeof(norm) - 1) ? n : sizeof(norm) - 1;
+        size_t q = 0;
+        LONG cur = *len;
+        if (cur < 0) cur = 0;
+        bool prevNL = (cur == 0) || (buf[cur - 1] == '\n');   // 开头不留空行
+        for (size_t i = 0; i < take; ++i) {
+            const char c = src[i];
+            if (c == '\n') {
+                if (prevNL) continue;
+                prevNL = true;
+            } else {
+                prevNL = false;
+            }
+            norm[q++] = c;
+        }
+        if (q > 0) StreamAppend(buf, len, cap, norm, q);
+        src += take;
+        n -= take;
+    }
+}
+
 // 进行中的对话请求句柄(取消用, 2026-08-22): 工作线程创建请求后写入, 关闭前"取出";
 // 主线程 CancelChatRequest 同样取出并关闭——InterlockedExchangePointer 保证
 // 句柄只有一个关闭者(谁取出谁负责关闭), 绝不双关
@@ -217,13 +290,21 @@ static void ChatReqDone(void* hReq) {
     }
 }
 
+// 单次请求最多几条消息(2026-12-03 第百八十九轮之二): 原来是硬编码 120, 与
+// `roles[128]` 配套; 64 轮窗口 = 1 + 64*2 + 1 = 130 条, 一到 60 轮就撞上限,
+// `StartChatRequest` 直接 return false(不打任何日志), 上层只看到"已有请求在跑"。
+// 现在放宽到 256, 数组与判定用同一个常量, 不许再各写一个数。
+// 第百九十五轮窗口 64 -> 80 后的实际上限: 1(系统) + 保留图 8x2(16) + 历史 80x2(160) + 1(本轮) = 178 条,
+// 仍在 256 以内; 以后抬窗口/抬 P2DS_KEEP_MAX 要回来重算这一行。
+#define P2DS_CHAT_MAX_MESSAGES 256
+
 struct ChatTask {
     char key[512];
     char model[128];
     bool thinking;       // 深度思考模式
     bool search;         // 搜索模式
     int  msgCount;
-    char roles[128];     // 每条消息一个角色码: 's'/'u'/'a'
+    char roles[P2DS_CHAT_MAX_MESSAGES];   // 每条消息一个角色码: 's'/'u'/'a'
     char* texts;         // malloc 拼接: 各消息文本依次以 \0 结尾
     // v0.6.0 (2026-11-14, autoplay 单跳看图): 可选图片, 挂在**最后一条 user 消息**上.
     // 为什么: 旧观察回环是"截图 -> 单独调一次识图 API 拿文字描述 -> 再决策", 两次网络
@@ -234,7 +315,14 @@ struct ChatTask {
     // 空串 = 这条消息不带图. 为什么: 只挂"当前这一帧"时模型每轮都是第一次看见画面,
     // 走两步就把路忘了; 最近几帧一起挂上, 它才有"刚才在哪 / 现在在哪"的连续感.
     char* images;
-    bool noImages;   // true = 本次请求一张图都不挂(服务端拒图后的重发兜底)
+    bool noImages;    // true = 本次请求一张图都不挂(服务端拒图后的重发兜底)
+    bool forceInline; // true = 本次请求不用 file_id, 全部内联 base64(file_id 被拒后的重发兜底)
+    int  fileIdUsed;  // 本次 BuildChatBody 用 file_id 引用的图片张数
+    // 2026-12-03: 记忆整理轮强制深度思考 + reasoning_effort=max. 设置页的 thinking
+    // 开关对这类轮次无效(整理记忆是离线活, 宁可慢也要想全), 所以单独一个标志而不是复用 thinking.
+    bool forceDeepThink;
+    // 第百九十九轮: 本次请求走流式(SSE). 服务端不认流式时 ChatThread 就地关掉它重发一次.
+    bool stream;
 };
 
 // 取第 idx 条消息的文本(texts 里顺序存放)
@@ -478,30 +566,105 @@ void DumpSearchDebug(const char* data, size_t len) {
 }
 
 
+// ---- SSE 增量解析(第百九十九轮) ----
+// 只按 '\n' 切"完整行": 半行留在缓冲里等下次读; 每处理完一行立刻把换行还原,
+// 因为原始 SSE 正文还要留给 LogUsage / 搜索来源收集(它们在这段文本里找字段).
+struct SseState {
+    size_t scan;   // 已处理到的字节偏移
+    bool   done;   // 见过 "data: [DONE]"
+};
+
+// 在一段 JSON / SSE 行里找 "finish_reason": "<value>"(容忍冒号两侧空白与多行). 返回值真假.
+// 第两百一十七轮: 之前只认 content_filter(见 LogUsage), length 这种"回答被截断"没人管 ——
+// 玩家看到的是一句话说到一半就没有了, 既不知道是自己设的 max_tokens 太小, 也不知道可以续问.
+static bool FinishReasonIs(const char* json, const char* value) {
+    if (!json || !value) return false;
+    const size_t vl = strlen(value);
+    const char* p = json;
+    while ((p = strstr(p, "\"finish_reason\"")) != nullptr) {
+        p += 15;                                  // 跳过 "finish_reason" 这 15 个字符
+        while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') ++p;
+        if (*p != ':') continue;
+        ++p;
+        while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') ++p;
+        if (*p != '"') continue;
+        ++p;
+        if (strncmp(p, value, vl) == 0) return true;
+    }
+    return false;
+}
+
+static void SseConsume(char* resp, size_t total, SseState* st) {
+    if (!resp || !st) return;
+    char tmp[8192];
+    while (st->scan < total) {
+        char* base = resp + st->scan;
+        char* nl = static_cast<char*>(memchr(base, '\n', total - st->scan));
+        if (!nl) break;                       // 半行: 等下次读
+        const size_t lineLen = static_cast<size_t>(nl - base);
+        st->scan += lineLen + 1;
+        const char saved = *nl;
+        *nl = 0;
+        size_t use = lineLen;
+        // 行尾的 \r 与空格只是为了让解析好读, 解析完必须原样写回: 这段原始 SSE 文本
+        // 还要交给 LogUsage / 搜索来源收集, 而它们是用 strstr 扫整块的 —— 留下一个 0
+        // 就等于让它们只看见第一行.
+        char tail[8] = {0};
+        size_t tailLen = 0;
+        while (use > 0 && tailLen < sizeof(tail) &&
+               (base[use - 1] == '\r' || base[use - 1] == ' ')) {
+            tail[tailLen++] = base[use - 1];
+            base[--use] = 0;
+        }
+        if (strncmp(base, "data:", 5) == 0) {
+            const char* p = base + 5;
+            while (*p == ' ') ++p;
+            if (strcmp(p, "[DONE]") == 0) {
+                st->done = true;
+            } else if (*p == '{') {
+                if (FinishReasonIs(p, "length")) InterlockedExchange(&g_ReplyTruncated, 1);
+                // 注意: ExtractField 找的是 ""content""(带引号), "reasoning_content" 不会误命中
+                if (ExtractField(p, "content", tmp, sizeof(tmp)) && tmp[0]) {
+                    StreamAppendCollapsed(g_ChatReply, &g_ChatReplyLen, sizeof(g_ChatReply), tmp, strlen(tmp));
+                }
+                if (ExtractField(p, "reasoning_content", tmp, sizeof(tmp)) && tmp[0]) {
+                    StreamAppend(g_ChatReasoning, &g_ChatReasoningLen, sizeof(g_ChatReasoning),
+                                 tmp, strlen(tmp));
+                }
+            }
+        }
+        for (size_t k = 0; k < tailLen; ++k) base[use + k] = tail[tailLen - 1 - k];
+        *nl = saved;   // 还原原始 SSE 文本(尾部的 \r/空格在上面已逐字节写回)
+    }
+}
+
 // 在 hConn 上执行一次 POST: 返回 HTTP 状态码(-1 = 网络错误); 响应体 0 结尾写入 outBuf
 // 计时(2026-11-18, 第九十轮): 三个可选出参给出分段耗时, 用来区分"握手慢 / 服务端慢 / 读包慢"
 //   outSendMs  = 发请求前 -> 请求体发完(DNS + TCP + TLS 握手 + 上传都算在这段)
 //   outFirstMs = 发完 -> 收到响应头(服务端思考/联网搜索; 非流式时通常占大头)
 //   outBodyMs  = 收到响应头 -> 响应体读完
-int PostJson(void* hConn, const wchar_t* path, const char* key, const char* body,
-             char* outBuf, size_t outCap, size_t* outLen,
-             int* outSendMs = nullptr, int* outFirstMs = nullptr, int* outBodyMs = nullptr) {
+// 通用 POST: 显式 contentType + 长度(多段表单是二进制, 不能靠 strlen)
+int PostRaw(void* hConn, const wchar_t* path, const char* key, const char* contentType,
+            const char* body, size_t bodyLen,
+            char* outBuf, size_t outCap, size_t* outLen,
+            int* outSendMs, int* outFirstMs, int* outBodyMs,
+            const wchar_t* acceptType = L"application/json",
+            SseState* sse = nullptr) {
     if (outSendMs) *outSendMs = -1;
     if (outFirstMs) *outFirstMs = -1;
     if (outBodyMs) *outBodyMs = -1;
-    const wchar_t* accept[] = { L"application/json", nullptr };
+    const wchar_t* accept[] = { acceptType, nullptr };   // 流式要求 text/event-stream
     void* hReq = g_Api.OpenRequest(hConn, L"POST", path, nullptr, nullptr,
                                    accept, WINHTTP_FLAG_SECURE);
     if (!hReq) return -1;
     InterlockedExchangePointer(&g_ChatActiveReq, hReq);   // 登记句柄(供主线程取消)
     char headerA[1200];
     snprintf(headerA, sizeof(headerA),
-             "Content-Type: application/json\r\nAuthorization: Bearer %s\r\n", key);
+             "Content-Type: %s\r\nAuthorization: Bearer %s\r\n", contentType, key);
     wchar_t header[1200] = {0};
     MultiByteToWideChar(CP_UTF8, 0, headerA, -1, header, 1200);
     g_Api.AddRequestHeaders(hReq, header, static_cast<unsigned long>(-1L),
                             WINHTTP_ADDREQ_FLAG_ADD);
-    size_t bodyLen = strlen(body);
     const ULONGLONG tSend0 = GetTickCount64();
     int sendOk = g_Api.SendRequest(hReq, nullptr, 0, const_cast<char*>(body),
                                    static_cast<unsigned long>(bodyLen),
@@ -538,10 +701,12 @@ int PostJson(void* hConn, const wchar_t* path, const char* key, const char* body
         }
     }
     size_t respLen = 0;
+    size_t totalRead = 0;   // 流式会压实缓冲, "精确读满"只能看累计字节数
     unsigned long zeroWaits = 0;
     unsigned long maxZeroWait = 20;   // 首字节前: 最多 1 秒(20 x 50ms)
     for (;;) {
-        if (contentLen > 0 && respLen >= contentLen) break;   // 精确读完
+        if (sse && sse->done) break;   // 见到 data: [DONE] 就收工(无 Content-Length 时没有别的终点)
+        if (contentLen > 0 && totalRead >= contentLen) break;   // 精确读完
         unsigned long avail = 0;
         if (!g_Api.QueryDataAvailable(hReq, &avail)) break;
         if (avail == 0) {
@@ -553,18 +718,48 @@ int PostJson(void* hConn, const wchar_t* path, const char* key, const char* body
         maxZeroWait = 40;             // 无 Content-Length 时: 最多再等 2 秒
         unsigned long chunk = (avail > outCap - respLen - 1)
                               ? static_cast<unsigned long>(outCap - respLen - 1) : avail;
+        if (chunk == 0 && sse && respLen > 0) {
+            // 流式: 缓冲满了就压实(丢掉已处理完的前缀), 腾出空间继续读 —— 否则
+            // 长回答(SSE 带 JSON 包装, 比正文大好几倍)会在半路被截断
+            const size_t keep = respLen - sse->scan;
+            memmove(outBuf, outBuf + sse->scan, keep);
+            respLen = keep;
+            sse->scan = 0;
+            chunk = (avail > outCap - respLen - 1)
+                    ? static_cast<unsigned long>(outCap - respLen - 1) : avail;
+        }
         if (chunk == 0) break;
         unsigned long read = 0;
         if (!g_Api.ReadData(hReq, outBuf + respLen, chunk, &read)) break;
         if (read == 0) break;
         respLen += read;
-        if (respLen + 1 >= outCap) break;
-    }
-    outBuf[respLen] = 0;
+        totalRead += read;
+        if (sse) {
+            SseConsume(outBuf, respLen, sse);
+            // 平时的压实阈值: 只保留还没处理过的尾巴, 原始文本够 LogUsage/来源收集用
+            const size_t kStreamKeep = 192u * 1024u;
+            if (respLen > kStreamKeep) {
+                const size_t keep = respLen - sse->scan;
+                memmove(outBuf, outBuf + sse->scan, keep);
+                respLen = keep;
+                sse->scan = 0;
+            }
+        } else if (respLen + 1 >= outCap) {
+            break;
+        }
+    }    outBuf[respLen] = 0;
     if (outLen) *outLen = respLen;
     if (outBodyMs) *outBodyMs = static_cast<int>(GetTickCount64() - tBody0);
     ChatReqDone(hReq);
     return static_cast<int>(status);
+}
+
+// 纯 JSON 版(长度 = strlen): 对话补全/测试连接等走这里
+int PostJson(void* hConn, const wchar_t* path, const char* key, const char* body,
+             char* outBuf, size_t outCap, size_t* outLen,
+             int* outSendMs = nullptr, int* outFirstMs = nullptr, int* outBodyMs = nullptr) {
+    return PostRaw(hConn, path, key, "application/json", body, strlen(body),
+                   outBuf, outCap, outLen, outSendMs, outFirstMs, outBodyMs);
 }
 
 
@@ -578,6 +773,9 @@ void Base64Encode(const unsigned char* src, size_t len, char* dst, size_t cap);
 
 // 单张聊天附图上限(与识图路径同量级; 官方单图 32MiB / 请求体 48MiB, 这里保守)
 const size_t kMaxChatImage = 8 * 1024 * 1024;
+// 第百九十轮: 官方(zh-cn/guides/vision.md#限制)请求体 48 MiB, 内联图片计入该上限.
+// 8 MB 单图 x 9 张(base64 后约 96 MB)理论上能撑爆, 所以再卡一个内联总量, 留 8 MB 给文本/JSON.
+const size_t kMaxInlineTotal = 40 * 1024 * 1024;
 
 // 按扩展名给 MIME(截图始终是 jpg, 其余是兜底)
 static const char* ImageMimeFromPath(const char* path) {
@@ -617,13 +815,418 @@ static unsigned char* LoadImageFile(const char* path, size_t* outLen) {
     return buf;
 }
 
-char* BuildChatBody(ChatTask* task, const char* extraForLastUser, bool withSearch) {
+// ===== Files API(2026-12-03, 第百九十轮): 截图上传一次, 之后每轮只传 file_id =====
+// 官方(zh-cn/guides/files_api.md): POST /files  multipart(purpose=user_data + file) ->
+// {"id":"file-api-..."}; 对话里用 {"type":"file","file_id":"..."} 引用(与 image_url 互斥,
+// 此时 detail 被忽略). 图片单张 64 MiB, 单请求最多 600 张.
+// 为什么要这个: 多帧历史每轮把最近 N 张截图整张 base64 重发(4 张约 1.06 MB, 8 张约 1.9 MB),
+// 换成 id 后每轮只上传"本轮这一张新截图", 其余是几十字节; 有它 frames 8 才不至于把自己拖慢.
+// 回收: 上传时带 expires_after[seconds]=3600(官方允许 3600..2592000), 服务端一小时自动删除;
+// 本地按 3000 秒当过期(过期就重传), 正常路径基本不会撞上"id 已被删掉"的 400.
+#define P2DS_FILE_MAX_IDS      512
+#define P2DS_FILE_ID_CAP        96
+#define P2DS_FILE_TTL_SECONDS 7200                       // 服务端保留 2 小时(官方允许 3600..2592000)
+#define P2DS_FILE_LOCAL_TTL   (P2DS_FILE_TTL_SECONDS - 600)   // 本地缓存提前 10 分钟作废, 别拿到刚过期的 id
+
+struct FileIdEntry {
+    char path[MAX_PATH];
+    char id[P2DS_FILE_ID_CAP];
+    LONG uploadedAt;     // epoch 秒(0 = 未知, 按过期处理)
+};
+
+static FileIdEntry g_FileIds[P2DS_FILE_MAX_IDS];
+static int  g_FileIdCount  = 0;      // 已填槽位(写满后从头覆盖最老的)
+static int  g_FileIdNext   = 0;
+static bool g_FileIdLoaded = false;
+static bool g_FileIdOn     = true;   // p2ds_fileid: 默认开; 任何一步失败都退回内联 base64
+static int  g_FileIdUploads = 0;
+static int  g_FileIdReuses  = 0;
+static int  g_FileIdRejects = 0;     // 服务端连续不认 file_id 的次数(2 次自动关)
+
+static LONG FileIdNow() {
+    return static_cast<LONG>(time(nullptr));
+}
+
+// p2ds_content\file_ids.txt: 一行一条 "<file_id>\t<epoch>\t<本地路径>"
+static void FileIdCachePath(char* out, size_t cap) {
+    char exe[MAX_PATH] = {0};
+    GetModuleFileNameA(nullptr, exe, MAX_PATH);
+    char* slash = strrchr(exe, '\\');
+    if (slash) *(slash + 1) = 0;
+    snprintf(out, cap, "%sp2ds_content\\file_ids.txt", exe);
+}
+
+// 缓存表由聊天线程(上传 / 查 id)与回收线程(删除后剪条目)共用: 内存表 + file_ids.txt 的
+// 每一次读写都要拿这把锁. 锁只包住内存操作与整份重写, 绝不包住网络请求.
+static SRWLOCK g_FileIdLock = SRWLOCK_INIT;
+
+// 不带锁的加载(调用方已持锁)
+static void FileIdCacheLoadLocked() {
+    if (g_FileIdLoaded) return;
+    g_FileIdLoaded = true;
+    char cachePath[MAX_PATH];
+    FileIdCachePath(cachePath, sizeof(cachePath));
+    FILE* f = fopen(cachePath, "rb");
+    if (!f) return;
+    char line[MAX_PATH + P2DS_FILE_ID_CAP + 32];
+    int loaded = 0;
+    while (fgets(line, sizeof(line), f)) {
+        char* nl = strpbrk(line, "\r\n");
+        if (nl) *nl = 0;
+        char* tab1 = strchr(line, '\t');
+        if (!tab1) continue;
+        *tab1 = 0;
+        char* tab2 = strchr(tab1 + 1, '\t');
+        if (!tab2) continue;
+        *tab2 = 0;
+        const char* id   = line;
+        const char* num  = tab1 + 1;
+        const char* path = tab2 + 1;
+        if (strncmp(id, "file-", 5) != 0 || !path[0]) continue;
+        const int slot = g_FileIdNext;
+        snprintf(g_FileIds[slot].path, sizeof(g_FileIds[slot].path), "%s", path);
+        snprintf(g_FileIds[slot].id, sizeof(g_FileIds[slot].id), "%s", id);
+        g_FileIds[slot].uploadedAt = static_cast<LONG>(atol(num));
+        g_FileIdNext = (slot + 1) % P2DS_FILE_MAX_IDS;
+        if (g_FileIdCount < P2DS_FILE_MAX_IDS) ++g_FileIdCount;
+        ++loaded;
+    }
+    fclose(f);
+    if (loaded > 0) {
+        ConsoleMsg("P2DS: file: loaded %d cached id(s) from %s\n", loaded, cachePath);
+    }
+}
+
+// 查已有 id(过期/时间未知的按没有处理); 返回空串 = 需要上传
+static const char* FileIdFind(const char* localPath) {
+    if (!localPath || !localPath[0]) return "";
+    AcquireSRWLockExclusive(&g_FileIdLock);
+    FileIdCacheLoadLocked();
+    const LONG now = FileIdNow();
+    const char* hit = "";
+    for (int i = 0; i < P2DS_FILE_MAX_IDS; ++i) {
+        if (!g_FileIds[i].path[0]) continue;
+        if (_stricmp(g_FileIds[i].path, localPath) != 0) continue;
+        if (g_FileIds[i].uploadedAt <= 0 || now - g_FileIds[i].uploadedAt >= P2DS_FILE_LOCAL_TTL) break;
+        hit = g_FileIds[i].id;
+        break;
+    }
+    ReleaseSRWLockExclusive(&g_FileIdLock);
+    // 返回的是表内指针: 调用方(搭建请求体)只在同一次对话请求里用它, 而回收线程在
+    // g_ChatState == 1 时不动这张表, 所以这里不需要更长的生命周期.
+    return hit;
+}
+
+static void FileIdRemember(const char* localPath, const char* id) {
+    AcquireSRWLockExclusive(&g_FileIdLock);
+    FileIdCacheLoadLocked();
+    for (int i = 0; i < P2DS_FILE_MAX_IDS; ++i) {
+        if (g_FileIds[i].path[0] && _stricmp(g_FileIds[i].path, localPath) == 0) {
+            snprintf(g_FileIds[i].id, sizeof(g_FileIds[i].id), "%s", id);
+            g_FileIds[i].uploadedAt = FileIdNow();
+            ReleaseSRWLockExclusive(&g_FileIdLock);
+            return;
+        }
+    }
+    const int slot = g_FileIdNext;
+    snprintf(g_FileIds[slot].path, sizeof(g_FileIds[slot].path), "%s", localPath);
+    snprintf(g_FileIds[slot].id, sizeof(g_FileIds[slot].id), "%s", id);
+    g_FileIds[slot].uploadedAt = FileIdNow();
+    g_FileIdNext = (slot + 1) % P2DS_FILE_MAX_IDS;
+    if (g_FileIdCount < P2DS_FILE_MAX_IDS) ++g_FileIdCount;
+    ReleaseSRWLockExclusive(&g_FileIdLock);
+}
+
+// 服务端不认这个 id(图被删/过期): 本地条目作废, 下一轮重新上传
+static void FileIdDrop(const char* localPath) {
+    if (!localPath || !localPath[0]) return;
+    AcquireSRWLockExclusive(&g_FileIdLock);
+    for (int i = 0; i < P2DS_FILE_MAX_IDS; ++i) {
+        if (g_FileIds[i].path[0] && _stricmp(g_FileIds[i].path, localPath) == 0) {
+            g_FileIds[i].path[0] = 0;
+            g_FileIds[i].id[0] = 0;
+            g_FileIds[i].uploadedAt = 0;
+        }
+    }
+    ReleaseSRWLockExclusive(&g_FileIdLock);
+}
+
+// 整份重写 file_ids.txt(回收删除一条后剪枝用). 历史实现是纯 append, 所以被删掉的图会
+// 留下一条永远用不上的行; 这里按内存表重写, 顺带把过期的行也带走. 调用方已持锁.
+static void FileIdCacheRewriteLocked() {
+    char cachePath[MAX_PATH];
+    FileIdCachePath(cachePath, sizeof(cachePath));
+    FILE* f = fopen(cachePath, "wb");
+    if (!f) return;
+    for (int i = 0; i < P2DS_FILE_MAX_IDS; ++i) {
+        if (!g_FileIds[i].path[0] || !g_FileIds[i].id[0]) continue;
+        fprintf(f, "%s\t%ld\t%s\n", g_FileIds[i].id,
+                static_cast<long>(g_FileIds[i].uploadedAt), g_FileIds[i].path);
+    }
+    fclose(f);
+}
+
+// 一张图已经从服务端删掉了: 内存条目作废, 并把台账重写一遍(下一轮不会拿死 id 去请求)
+static void FileIdForget(const char* localPath) {
+    if (!localPath || !localPath[0]) return;
+    AcquireSRWLockExclusive(&g_FileIdLock);
+    bool hit = false;
+    for (int i = 0; i < P2DS_FILE_MAX_IDS; ++i) {
+        if (g_FileIds[i].path[0] && _stricmp(g_FileIds[i].path, localPath) == 0) {
+            g_FileIds[i].path[0] = 0;
+            g_FileIds[i].id[0] = 0;
+            g_FileIds[i].uploadedAt = 0;
+            hit = true;
+        }
+    }
+    if (hit) FileIdCacheRewriteLocked();
+    ReleaseSRWLockExclusive(&g_FileIdLock);
+}
+
+static void FileIdCacheAppend(const char* localPath, const char* id) {
+    char cachePath[MAX_PATH];
+    FileIdCachePath(cachePath, sizeof(cachePath));
+    AcquireSRWLockExclusive(&g_FileIdLock);
+    FILE* f = fopen(cachePath, "ab");
+    if (f) {
+        fprintf(f, "%s\t%ld\t%s\n", id, static_cast<long>(FileIdNow()), localPath);
+        fclose(f);
+    }
+    ReleaseSRWLockExclusive(&g_FileIdLock);
+}
+
+// 把一张本地图片传到 Files API. 成功写 outId 返回 true; 失败一律 false(调用方内联 base64)
+static bool UploadImageToFiles(void* hConn, const char* key, const char* localPath,
+                               char* outId, size_t outCap) {
+    outId[0] = 0;
+    size_t imgLen = 0;
+    unsigned char* img = LoadImageFile(localPath, &imgLen);
+    if (!img) return false;
+    const char* base = strrchr(localPath, '\\');
+    base = base ? base + 1 : localPath;
+    const char* mime = ImageMimeFromPath(localPath);
+    const char* bnd  = "----P2DSFileBoundary93ba71";
+    char head[768];
+    const int headLen = snprintf(head, sizeof(head),
+        "--%s\r\nContent-Disposition: form-data; name=\"purpose\"\r\n\r\nuser_data\r\n"
+        "--%s\r\nContent-Disposition: form-data; name=\"expires_after[anchor]\"\r\n\r\ncreated_at\r\n"
+        "--%s\r\nContent-Disposition: form-data; name=\"expires_after[seconds]\"\r\n\r\n%d\r\n"
+        "--%s\r\nContent-Disposition: form-data; name=\"file\"; filename=\"%s\"\r\n"
+        "Content-Type: %s\r\n\r\n",
+        bnd, bnd, bnd, P2DS_FILE_TTL_SECONDS, bnd, base, mime);
+    char tail[128];
+    const int tailLen = snprintf(tail, sizeof(tail), "\r\n--%s--\r\n", bnd);
+    const size_t total = static_cast<size_t>(headLen) + imgLen + static_cast<size_t>(tailLen);
+    char* body = static_cast<char*>(malloc(total));
+    char* resp = static_cast<char*>(malloc(8192));
+    bool ok = false;
+    if (body && resp) {
+        memcpy(body, head, static_cast<size_t>(headLen));
+        memcpy(body + headLen, img, imgLen);
+        memcpy(body + headLen + imgLen, tail, static_cast<size_t>(tailLen));
+        char ctype[128];
+        snprintf(ctype, sizeof(ctype), "multipart/form-data; boundary=%s", bnd);
+        size_t respLen = 0;
+        const int status = PostRaw(hConn, L"/files", key, ctype, body, total,
+                                   resp, 8192, &respLen, nullptr, nullptr, nullptr);
+        if (status == 200) {
+            const char* p = strstr(resp, "\"id\"");
+            if (p) {
+                p = strchr(p, ':');
+                if (p) {
+                    ++p;
+                    while (*p == ' ' || *p == '\"') ++p;
+                    const char* e = p;
+                    while (*e && *e != '\"' && static_cast<size_t>(e - p) + 1 < outCap) ++e;
+                    if (e > p) {
+                        memcpy(outId, p, static_cast<size_t>(e - p));
+                        outId[e - p] = 0;
+                        ok = (strncmp(outId, "file-", 5) == 0);
+                    }
+                }
+            }
+            if (!ok) ConsoleMsg("P2DS: WARNING: file upload returned no id: %.160s\n", resp);
+        } else {
+            ConsoleMsg("P2DS: WARNING: file upload failed (HTTP %d) for %s - inline base64\n",
+                       status, base);
+        }
+    }
+    free(resp);
+    free(body);
+    free(img);
+    return ok;
+}
+
+// 取(必要时上传)一条本地图片的 file_id; 任何失败返回 ""(调用方退回内联 base64)
+static const char* FileIdFor(void* hConn, const char* key, const char* localPath) {
+    if (!g_FileIdOn || !hConn || !key || !key[0] || !localPath || !localPath[0]) return "";
+    const char* hit = FileIdFind(localPath);
+    if (hit[0]) {
+        ++g_FileIdReuses;
+        return hit;
+    }
+    char id[P2DS_FILE_ID_CAP] = {0};
+    const ULONGLONG t0 = GetTickCount64();
+    if (!UploadImageToFiles(hConn, key, localPath, id, sizeof(id))) return "";
+    ++g_FileIdUploads;
+    ConsoleMsg("P2DS: file: uploaded %s -> %s (%lu ms, ttl %ds)\n",
+               localPath, id, static_cast<unsigned long>(GetTickCount64() - t0),
+               P2DS_FILE_TTL_SECONDS);
+    FileIdRemember(localPath, id);
+    FileIdCacheAppend(localPath, id);
+    return FileIdFind(localPath);
+}
+
+// ===== 空间资源回收(第两百零七轮, 玩家 m06075): 删掉已经用不上的截图 =====
+// 玩家原话:「回收autoplay自己创建的截图 如果压缩对话时某些截图用不上了 直接删掉 不要占用
+// 空间 同时释放FileAPI的截图内容」. 数据层(ChatHistory)只报告"这张图离开了视野", 这里负责
+// 两件慢事: DELETE /files/:id 删掉服务端那份, 然后删本地文件并把 file_ids.txt 里那行剪掉.
+// 为什么单开一个线程: 删除要走网络(通常几百毫秒), 不能挂在游戏帧或聊天线程上.
+// 安全门: 有对话请求在飞(g_ChatState == 1)时一律不动 —— 那一轮可能正在读同一张图,
+// 也可能正在上传/复用 id; 队列里有东西但暂时不能动就等 120 ms 再看.
+#define P2DS_RECLAIM_MAX 128
+struct ReclaimItem {
+    char path[MAX_PATH];
+    char key[128];      // 删除请求要带 API key, 入队时从 UI 侧拷一份
+};
+static ReclaimItem     g_ReclaimQueue[P2DS_RECLAIM_MAX];
+static volatile LONG   g_ReclaimHead = 0;   // 生产者(UI 线程)写
+static volatile LONG   g_ReclaimTail = 0;   // 消费者(回收线程)写
+static HANDLE          g_ReclaimThread = nullptr;
+static volatile LONG   g_ReclaimStop = 0;
+static volatile LONG   g_ReclaimOn   = 1;   // p2ds_reclaim: 0 = 只丢内存, 什么都不删
+static volatile LONG   g_ReclaimDone = 0;
+static volatile LONG   g_ReclaimFail = 0;
+
+// DELETE /files/{id}: 200 = 删了, 404 = 服务端早就没有了(同样算成功), 其它 = 失败.
+// 不走 PostRaw: 那个函数会把句柄登记成"当前对话请求"(g_ChatActiveReq), 而取消对话
+// (CancelChatRequest)不该碰到回收线程的句柄 —— 两条线各管各的.
+static int DeleteRemoteFile(void* hConn, const char* key, const char* id) {
+    if (!hConn || !id || !id[0]) return -1;
+    wchar_t wid[P2DS_FILE_ID_CAP] = {0};
+    if (MultiByteToWideChar(CP_UTF8, 0, id, -1, wid, P2DS_FILE_ID_CAP) <= 0) return -1;
+    wchar_t path[P2DS_FILE_ID_CAP + 16] = {0};
+    lstrcpynW(path, L"/files/", P2DS_FILE_ID_CAP + 16);
+    lstrcatW(path, wid);
+    const wchar_t* accept[] = { L"application/json", nullptr };
+    void* hReq = g_Api.OpenRequest(hConn, L"DELETE", path, nullptr, nullptr,
+                                   accept, WINHTTP_FLAG_SECURE);
+    if (!hReq) return -1;
+    char headerA[256];
+    snprintf(headerA, sizeof(headerA), "Authorization: Bearer %s\r\n", key ? key : "");
+    wchar_t header[256] = {0};
+    MultiByteToWideChar(CP_UTF8, 0, headerA, -1, header, 256);
+    g_Api.AddRequestHeaders(hReq, header, static_cast<unsigned long>(-1L), WINHTTP_ADDREQ_FLAG_ADD);
+    if (!g_Api.SendRequest(hReq, nullptr, 0, nullptr, 0, 0, nullptr) ||
+        !g_Api.ReceiveResponse(hReq, nullptr)) {
+        g_Api.CloseHandleFn(hReq);
+        return -1;
+    }
+    unsigned long status = 0;
+    unsigned long size = sizeof(status);
+    unsigned long index = 0;
+    if (!g_Api.QueryHeaders(hReq, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+                            WINHTTP_HEADER_NAME_BY_INDEX, &status, &size, &index)) {
+        status = 0;
+    }
+    // 把响应体排空: 不读就走, 关闭句柄时可能让服务端看到一次中断
+    char sink[512];
+    for (;;) {
+        unsigned long avail = 0;
+        if (!g_Api.QueryDataAvailable(hReq, &avail) || avail == 0) break;
+        unsigned long got = 0;
+        if (!g_Api.ReadData(hReq, sink, static_cast<unsigned long>(sizeof(sink)), &got) || got == 0) break;
+    }
+    g_Api.CloseHandleFn(hReq);
+    return static_cast<int>(status);
+}
+
+// 回收线程: 取一条 -> 删服务端那份 -> 删本地文件 -> 剪掉台账里那一行
+static unsigned __stdcall ReclaimThread(void* param) {
+    (void)param;
+    p2dscrash::SetThreadTag("net-reclaim");
+    void* hSession = nullptr;
+    void* hConn = nullptr;
+    for (;;) {
+        if (g_ReclaimStop) break;
+        const LONG head = g_ReclaimHead;
+        const LONG tail = g_ReclaimTail;
+        if (head == tail) {   // 队列空了: 把连接收起来, 等下一批(不占着 TLS 连接)
+            if (hConn) { g_Api.CloseHandleFn(hConn); hConn = nullptr; }
+            if (hSession) { g_Api.CloseHandleFn(hSession); hSession = nullptr; }
+            Sleep(120);
+            continue;
+        }
+        if (g_ChatState == 1) {   // 有对话请求在飞: 它会读图/复用 id, 等它落地
+            Sleep(120);
+            continue;
+        }
+        if (g_ReclaimOn == 0) {   // p2ds_reclaim 0: 队列照收照丢, 但一个文件都不碰
+            InterlockedExchange(&g_ReclaimTail, tail + 1);
+            continue;
+        }
+        ReclaimItem item;
+        memcpy(&item, &g_ReclaimQueue[tail % P2DS_RECLAIM_MAX], sizeof(item));
+        InterlockedExchange(&g_ReclaimTail, tail + 1);
+        if (!item.path[0]) continue;
+
+        char id[P2DS_FILE_ID_CAP] = {0};
+        const char* hit = FileIdFind(item.path);
+        if (hit && hit[0]) snprintf(id, sizeof(id), "%s", hit);
+
+        bool remoteOk = true;
+        char remote[64] = "none";
+        if (id[0]) {
+            if (!hSession) {
+                hSession = g_Api.Open(L"P2DS/1.0", 0, nullptr, nullptr, 0);
+                if (hSession) {
+                    g_Api.SetTimeouts(hSession, 5000, 5000, 5000, 10000);
+                    hConn = g_Api.Connect(hSession, L"api.deepseek.com", 443, 0);
+                }
+            }
+            if (!hConn) {
+                remoteOk = false;
+                snprintf(remote, sizeof(remote), "no connection");
+            } else {
+                const int st = DeleteRemoteFile(hConn, item.key, id);
+                if (st == 200) snprintf(remote, sizeof(remote), "deleted");
+                else if (st == 404) snprintf(remote, sizeof(remote), "already gone");
+                else {
+                    remoteOk = false;
+                    snprintf(remote, sizeof(remote), "kept (HTTP %d)", st);
+                }
+            }
+        }
+        if (remoteOk) {
+            FileIdForget(item.path);   // 台账同步剪掉, 下一轮不会拿一个已删的 id 去请求
+            InterlockedIncrement(&g_ReclaimDone);
+        } else {
+            // 服务端那份没删掉也先记下来: 它带 expires_after, 两小时后自己消失
+            InterlockedIncrement(&g_ReclaimFail);
+        }
+        const bool localGone = (DeleteFileA(item.path) != 0);
+        const DWORD localErr = localGone ? 0 : GetLastError();
+        const char* localNote = localGone ? "deleted"
+                              : (localErr == ERROR_FILE_NOT_FOUND ? "already gone" : "failed");
+        ConsoleMsg("P2DS: reclaim: %s (remote %s, local %s)\n",
+                   item.path, remote, localNote);
+    }
+    if (hConn) g_Api.CloseHandleFn(hConn);
+    if (hSession) g_Api.CloseHandleFn(hSession);
+    ConsoleMsg("P2DS: reclaim: worker stopped (%ld released, %ld failed)\n",
+               static_cast<long>(g_ReclaimDone), static_cast<long>(g_ReclaimFail));
+    return 0;
+}
+
+char* BuildChatBody(ChatTask* task, const char* extraForLastUser, bool withSearch, void* hConn) {
     size_t bodyNeed = 256;
     for (int i = 0; i < task->msgCount; ++i) {
         bodyNeed += 32 + strlen(TaskText(task, i)) * 2;
     }
     if (extraForLastUser) bodyNeed += strlen(extraForLastUser) * 2 + 64;
     if (withSearch) bodyNeed += 128;   // 联网工具声明(tools 数组)
+    if (task->forceDeepThink) bodyNeed += 64;   // reasoning_effort 字段
+    if (task->stream) bodyNeed += 96;           // stream + stream_options
 
     // v0.6.0 (2026-11-14, 多帧历史): 每条消息都可能带附图(最近几帧 + 当前帧). base64
     // 字符集只有 A-Za-z0-9+/= 与普通标点, **无需 JSON 转义**, 所以不经过 esc 缓冲
@@ -631,10 +1234,18 @@ char* BuildChatBody(ChatTask* task, const char* extraForLastUser, bool withSearc
     // 消息退回纯文本并告警, 绝不让整轮请求失败.
     char** b64s = static_cast<char**>(calloc(static_cast<size_t>(task->msgCount), sizeof(char*)));
     if (!b64s) return nullptr;
+    task->fileIdUsed = 0;
+    size_t inlineTotal = 0;   // 已编码进请求体的 base64 字节数(卡官方 48 MiB 请求体上限)
     if (!task->noImages) {
         for (int i = 0; i < task->msgCount; ++i) {
             const char* path = MessageImage(task, i);
             if (!path[0]) continue;
+            // 第百九十轮: 这条图已上传过(或刚上传成功) -> 不读文件不编码, 直接用 file_id 引用
+            if (!task->forceInline && FileIdFor(hConn, task->key, path)[0]) {
+                ++task->fileIdUsed;
+                bodyNeed += 256;   // 文件引用块: 固定文本约 80 字节 + id(实际 41 字符) + 余量
+                continue;
+            }
             size_t imgLen = 0;
             unsigned char* img = LoadImageFile(path, &imgLen);
             if (!img) {
@@ -642,6 +1253,13 @@ char* BuildChatBody(ChatTask* task, const char* extraForLastUser, bool withSearc
                 continue;
             }
             const size_t cap = (imgLen + 2) / 3 * 4 + 1;
+            if (inlineTotal + cap > kMaxInlineTotal) {
+                ConsoleMsg("P2DS: WARNING: inline image budget reached (%lu MB), %s dropped from this request\n",
+                           static_cast<unsigned long>(inlineTotal / (1024 * 1024)), path);
+                free(img);
+                continue;
+            }
+            inlineTotal += cap;
             char* enc = static_cast<char*>(malloc(cap));
             if (enc) {
                 Base64Encode(img, imgLen, enc, cap);
@@ -652,7 +1270,11 @@ char* BuildChatBody(ChatTask* task, const char* extraForLastUser, bool withSearc
         }
     }
 
-    char* body = static_cast<char*>(malloc(bodyNeed));
+    // 第两百零四轮: 真实缓冲比估算大 8 KB. 估算是"每条 32 + 2 倍正文", 一旦偏小,
+    // 下面那些 snprintf(body + off, bodyCap - off, ...) 的 size 会先变成 0 (截断),
+    // 再变成 size_t 下溢 = 近乎无穷 = 直接写到堆上. 留 8 KB 余量把这条路彻底堵死.
+    const size_t bodyCap = bodyNeed + 8192;
+    char* body = static_cast<char*>(malloc(bodyCap));
     if (!body) {
         FreeChatImages(b64s, task->msgCount);
         return nullptr;
@@ -675,17 +1297,30 @@ char* BuildChatBody(ChatTask* task, const char* extraForLastUser, bool withSearc
         return nullptr;
     }
     size_t off = 0;
-    off += static_cast<size_t>(snprintf(body + off, bodyNeed - off,
+    off += static_cast<size_t>(snprintf(body + off, bodyCap - off,
                                         "{\"model\":\"%s\"", task->model));
-    off += static_cast<size_t>(snprintf(body + off, bodyNeed - off,
-                                        ",\"thinking\":{\"type\":\"%s\"}",
-                                        task->thinking ? "enabled" : "disabled"));
+    if (task->forceDeepThink) {
+        // 官方文档: 同时给 thinking 对象时以它为准, reasoning_effort 的强度带不上去;
+        // 只给 reasoning_effort 时由它决定开关与强度(max = 最深的思考档).
+        off += static_cast<size_t>(snprintf(body + off, bodyCap - off,
+                                            ",\"reasoning_effort\":\"max\""));
+    } else if (task->thinking) {
+        // 2026-12-05 (玩家 m09391 "普通轮思考开关改low"): 普通轮不再发 thinking.enabled,
+        // 改成 reasoning_effort=low —— 思考照开, 但只给最浅一档: 思考与正文共用 max_tokens,
+        // 深度思考会把 4096 吃光(日志里 5 次 finish_reason=length / 6 次正文空只剩思考).
+        off += static_cast<size_t>(snprintf(body + off, bodyCap - off,
+                                            ",\"reasoning_effort\":\"low\""));
+    } else {
+        off += static_cast<size_t>(snprintf(body + off, bodyCap - off,
+                                            ",\"thinking\":{\"type\":\"%s\"}",
+                                            task->thinking ? "enabled" : "disabled"));
+    }
     if (!withSearch) {
         // 显式温度 0.7: 服务端默认 1.0 时模型易陷入重复输出循环(同一回答连说 3 遍,
         // 2026-08-20 实测; 参考 ds-chat 用 0.6). 声明联网工具后该参数被服务端忽略
-        off += static_cast<size_t>(snprintf(body + off, bodyNeed - off, ",\"temperature\":0.7"));
+        off += static_cast<size_t>(snprintf(body + off, bodyCap - off, ",\"temperature\":0.7"));
     }
-    off += static_cast<size_t>(snprintf(body + off, bodyNeed - off, ",\"messages\":["));
+    off += static_cast<size_t>(snprintf(body + off, bodyCap - off, ",\"messages\":["));
     int lastUser = -1;
     for (int i = 0; i < task->msgCount; ++i) {
         if (task->roles[i] == 'u') lastUser = i;
@@ -709,26 +1344,34 @@ char* BuildChatBody(ChatTask* task, const char* extraForLastUser, bool withSearc
         } else {
             JsonEscapeInto(text, esc, escCap);
         }
-        if (b64s[i]) {
+        const char* fid = (b64s[i] || task->forceInline) ? "" : FileIdFind(MessageImage(task, i));
+        if (fid[0]) {
+            // content 数组: [{type:text},{type:file,file_id}] —— 服务端按 id 取图, 不重传 base64
+            off += static_cast<size_t>(snprintf(body + off, bodyCap - off,
+                                                "%s{\"role\":\"%s\",\"content\":["
+                                                "{\"type\":\"text\",\"text\":\"%s\"},"
+                                                "{\"type\":\"file\",\"file_id\":\"%s\"}]}",
+                                                i ? "," : "", role, esc, fid));
+        } else if (b64s[i]) {
             // content 改成数组: [{type:text},{type:image_url}] —— Flash 自己看图,
             // 观察回环因此不再需要单独的识图请求(v0.6.0). 现在每条消息各挂各的图.
             const char* b64 = b64s[i];
             const size_t b64Len = strlen(b64);
-            off += static_cast<size_t>(snprintf(body + off, bodyNeed - off,
+            off += static_cast<size_t>(snprintf(body + off, bodyCap - off,
                                                 "%s{\"role\":\"%s\",\"content\":["
                                                 "{\"type\":\"text\",\"text\":\"%s\"},"
                                                 "{\"type\":\"image_url\",\"image_url\":"
                                                 "{\"url\":\"data:%s;base64,",
                                                 i ? "," : "", role, esc,
                                                 ImageMimeFromPath(MessageImage(task, i))));
-            if (off + b64Len + 64 < bodyNeed) {
+            if (off + b64Len + 64 < bodyCap) {
                 memcpy(body + off, b64, b64Len);
                 off += b64Len;
             }
-            off += static_cast<size_t>(snprintf(body + off, bodyNeed - off,
+            off += static_cast<size_t>(snprintf(body + off, bodyCap - off,
                                                 "\",\"detail\":\"high\"}}]}"));
         } else {
-            off += static_cast<size_t>(snprintf(body + off, bodyNeed - off,
+            off += static_cast<size_t>(snprintf(body + off, bodyCap - off,
                                                 "%s{\"role\":\"%s\",\"content\":\"%s\"}",
                                                 i ? "," : "", role, esc));
         }
@@ -742,14 +1385,22 @@ char* BuildChatBody(ChatTask* task, const char* extraForLastUser, bool withSearc
         // 注意: 这一支自己把 messages 数组收尾(那个 ']'), 所以下面的公共尾部必须按
         // withSearch 分支拼接 —— 否则会多出一个 ']'(2026-11-14 真实事故: 开搜索必 400,
         // "Failed to parse the request body as JSON: expected , or } at column 36778").
-        off += static_cast<size_t>(snprintf(body + off, bodyNeed - off,
+        off += static_cast<size_t>(snprintf(body + off, bodyCap - off,
                                             "],\"tools\":[{\"type\":\"deepseek_web_search\"},{\"type\":\"deepseek_read_url\"}]"));
     }
     // 2026-11-14 (v0.5.0): max_tokens 2048 -> 4096, 与 g_ChatReply 24576 配套.
+    // 2026-12-03: 记忆整理轮抬到 32768 —— 思考模式下 reasoning 与正文共用 max_tokens,
+    // 4096 会被推理吃光导致正文为空(笔记直接丢). 普通轮保持 4096 省钱.
+    const int maxTokens = task->forceDeepThink ? 32768 : 4096;
     // messages 的收尾 ']' 只在非搜索分支里拼(搜索分支已在上面自己收尾)
-    off += static_cast<size_t>(snprintf(body + off, bodyNeed - off,
-                                        withSearch ? ",\"stream\":false,\"max_tokens\":4096}"
-                                                   : "],\"stream\":false,\"max_tokens\":4096}"));
+    // 第百九十九轮: 流式要用 stream_options.include_usage —— 否则最后一个 chunk 没有 usage,
+    // 控制台的 token/缓存命中统计(LogUsage)在流式下就全空了.
+    char tailFmt[192];
+    snprintf(tailFmt, sizeof(tailFmt), "%s%s",
+             withSearch ? "," : "],",   // 搜索分支已经自己收了 ' ] '
+             task->stream ? "\"stream\":true,\"stream_options\":{\"include_usage\":true},\"max_tokens\":%d}"
+                          : "\"stream\":false,\"max_tokens\":%d}");
+    off += static_cast<size_t>(snprintf(body + off, bodyCap - off, tailFmt, maxTokens));
     free(esc);   // v0.6.0: 转义缓冲改成堆分配, 用完释放
     return body;
 }
@@ -856,6 +1507,16 @@ long JsonIntAfter(const char* from, const char* field, long fallback) {
 // 通常意味着提示词头部每轮都在变(时间戳/关卡串插进了 system 段), 症状是账单变贵
 // 而回答质量无变化——只看回答永远发现不了
 void LogUsage(const char* resp) {
+    // 第两百零三轮: 服务端内容安全层拒答时正文是空的(或只剩审核结论) —— 这两种字段出现就打一行,
+    // 否则"这一轮回复没内容"永远查不到原因(官方 guides/safety.md: 声明联网工具的请求也可能被拒答).
+    if (strstr(resp, "\"content_filter\""))
+        ConsoleMsg("P2DS: WARNING: finish_reason=content_filter - the server refused this reply\n");
+    if (FinishReasonIs(resp, "length")) {
+        InterlockedExchange(&g_ReplyTruncated, 1);
+        ConsoleMsg("P2DS: WARNING: finish_reason=length - the reply hit the max output tokens\n");
+    }
+    if (strstr(resp, "\"refusal\""))
+        ConsoleMsg("P2DS: WARNING: reply carries a refusal field (content moderation)\n");
     const char* u = strstr(resp, "\"usage\"");
     if (!u) return;
     const long in   = JsonIntAfter(u, "\"prompt_tokens\"", -1);
@@ -878,6 +1539,11 @@ void LogUsage(const char* resp) {
     if (tSearch > 0 || tFetch > 0 || tImage > 0) {
         ConsoleMsg("P2DS: search usage: search=%ld fetch=%ld image=%ld\n",
                    tSearch, tFetch, tImage);
+    }
+    // 审核 token 也按输出计费, 单独列为 safety_tokens; 非 0 说明这一轮服务端真的审了
+    const long safety = JsonIntAfter(u, "\"safety_tokens\"", -1);
+    if (safety > 0) {
+        ConsoleMsg("P2DS: safety: %ld tokens spent on the server-side safety review\n", safety);
     }
 }
 
@@ -943,6 +1609,43 @@ size_t DsmlBlockEnd(const char* s, size_t start) {
     return len;                                         // 没有收尾标记: 吞到串尾
 }
 
+// ---- 安全审核标签(第两百零三轮, 2026-12-04) ----
+// 症状: 偶发整条回复只有一段安全审核结论(实测 deepseek-flash + 联网工具, autoplay 第 42 轮):
+//       "<ds_safety>[用户未成年]否 [分类]... [判定]... [规则]无</ds_safety>Safe"
+//       它既不是回答也不是动作 —— 那一轮 autoplay 一步没动, 这段字还会进对话框与历史(模型下一轮会模仿).
+// 原因: 服务端内容安全层偶尔把审核结论原样写进正文. 官方 guides/safety.md: 声明联网工具的请求即使不开
+//       safety_check 也可能以拒答结束; 审核 token 记在 completion_tokens_details.safety_tokens 里.
+// 做法: 与 DSML 标记同样处理 —— 整块剥掉; 剥完只剩 "Safe" 也算没有正文, 交给"只收到标记"的重发一次.
+bool IsSafetyMarkAt(const char* p) {
+    if (p[0] != '<') return false;
+    const char* q = p + 1;
+    if (*q == '/') ++q;
+    return NoCaseStartsWith(q, "ds_safety");
+}
+
+// s[start] 是 '<': 量出 "</ds_safety>" 结束后的下标(大小写不敏感); 没有收尾就吞到串尾
+size_t SafetyBlockEnd(const char* s, size_t start) {
+    const size_t len = strlen(s);
+    for (size_t i = start + 1; i + 1 < len; ++i) {
+        if (s[i] != '<' || s[i + 1] != '/') continue;
+        if (!IsSafetyMarkAt(s + i)) continue;
+        const char* q = s + i + 2;
+        while (*q && *q != '>') ++q;
+        return (*q == '>') ? static_cast<size_t>(q - s) + 1 : static_cast<size_t>(q - s);
+    }
+    return len;
+}
+
+// 剥掉审核块之后只剩一个结论词("Safe" / "Safe." 之类)= 这一轮没有正文
+bool IsVerdictWordOnly(const char* s) {
+    while (*s == ' ' || *s == '\t' || *s == '\r' || *s == '\n') ++s;
+    if (!NoCaseStartsWith(s, "Safe")) return false;
+    const char* p = s + 4;
+    while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n' ||
+           *p == '.' || *p == '!' || *p == ':' || *p == ',') ++p;
+    return *p == 0;
+}
+
 // 去掉首尾空白(就地)
 void TrimBlankEdges(char* s) {
     const size_t len = strlen(s);
@@ -960,7 +1663,15 @@ int SanitizeReplyText(char* s, size_t cap) {
     size_t r = 0;
     size_t w = 0;
     size_t removed = 0;
+    size_t removedSafety = 0;
     while (s[r]) {
+        if (s[r] == '<' && IsSafetyMarkAt(s + r)) {
+            const size_t e = SafetyBlockEnd(s, r);
+            removedSafety += e - r;
+            removed += e - r;
+            r = e;
+            continue;
+        }
         if (s[r] == '<' && IsDsmlMarkAt(s + r)) {
             const size_t e = DsmlBlockEnd(s, r);
             removed += e - r;
@@ -972,12 +1683,63 @@ int SanitizeReplyText(char* s, size_t cap) {
     s[w] = 0;
     if (removed == 0) return 0;
     TrimBlankEdges(s);
-    ConsoleMsg("P2DS: WARNING: stripped %d bytes of tool-call markup from reply\n",
-               static_cast<int>(removed));
+    if (removedSafety > 0) {
+        ConsoleMsg("P2DS: WARNING: stripped %d bytes of safety-review markup from reply\n",
+                   static_cast<int>(removedSafety));
+        if (IsVerdictWordOnly(s)) s[0] = 0;   // 只剩 "Safe" 这类结论词 = 没有正文
+    }
+    if (removed > removedSafety) {
+        ConsoleMsg("P2DS: WARNING: stripped %d bytes of tool-call markup from reply\n",
+                   static_cast<int>(removed - removedSafety));
+    }
     if (s[0]) return 1;
     snprintf(s, cap, "%s", kMarkupOnlyReply);
-    ConsoleMsg("P2DS: WARNING: reply contained tool-call markup only - no answer text\n");
+    ConsoleMsg("P2DS: WARNING: reply contained markup only - no answer text\n");
     return 2;
+}
+
+// 流式轮收尾(第百九十九轮): 正文已经在 g_ChatReply 里(逐 delta 累积), 这里只做
+// 与非流式 ParseChatReply 同款的清洗与兜底, 并从原始 SSE 文本里取 usage 与搜索来源
+// (stream + include_usage 时最后一个 chunk 带 usage; annotations 也在这些 chunk 里).
+// 返回值: 0 = 没收到内容 / 1 = 正常 / 2 = 只有工具调用标记(调用方重发一次)
+int FinalizeStreamReply(const char* resp, size_t respLen, bool search, bool sawDone) {
+    p2dscrash::SetStage("chat finalize: usage");
+    // 第两百零八轮: 断流(没见到 [DONE])时内容是半句, 至少让它在控制台可见;
+    // 内容照旧保留 —— 玩家宁可看到半句, 也不愿意这一轮整个消失.
+    if (!sawDone) {
+        ConsoleMsg("P2DS: WARNING: stream ended without [DONE] (partial reply kept: %d bytes)\n",
+                   static_cast<int>(strlen(g_ChatReply)));
+    }
+    LogUsage(resp);
+    if (g_ChatReasoning[0]) {
+        ConsoleMsg("P2DS: [mind] reasoning (%d chars, streamed):\n%s\n--- end reasoning ---\n",
+                   static_cast<int>(strlen(g_ChatReasoning)), g_ChatReasoning);
+    }
+    if (!g_ChatReply[0]) {
+        if (!g_ChatReasoning[0]) {
+            char preview[512];
+            size_t pl = (respLen < 400) ? respLen : 400;
+            while (pl > 0 && ((unsigned char)resp[pl] & 0xC0) == 0x80) --pl;
+            memcpy(preview, resp, pl);
+            preview[pl] = 0;
+            for (char* q = preview; *q; ++q) {
+                if (*q == '\n' || *q == '\r' || *q == '\t') *q = ' ';
+            }
+            ConsoleMsg("P2DS: WARNING: stream ended without any content (%d bytes): %s\n",
+                       static_cast<int>(respLen), preview);
+            return 0;
+        }
+        snprintf(g_ChatReply, sizeof(g_ChatReply), "%s", g_ChatReasoning);
+        ConsoleMsg("P2DS: WARNING: content empty, using reasoning_content as reply\n");
+    }
+    p2dscrash::SetStage("chat finalize: cleanup %d B", static_cast<int>(strlen(g_ChatReply)));
+    TruncateInvalidUtf8(g_ChatReply);
+    CollapseWholeRepeat(g_ChatReply);
+    CollapseRepeatedParagraphs(g_ChatReply);
+    p2dscrash::SetStage("chat finalize: sanitize");
+    const int markupOnly = SanitizeReplyText(g_ChatReply, sizeof(g_ChatReply));
+    if (search && markupOnly != 2) ApplySearchSources(resp, g_ChatReply, sizeof(g_ChatReply));
+    return (markupOnly == 2) ? 2 : 1;
 }
 
 // 从 chat/completions 响应提取回复(content 优先, 空则回退 reasoning_content);
@@ -1124,7 +1886,8 @@ unsigned __stdcall ChatThread(void* param) {
         free(task);
         return 0;
     }
-    g_Api.SetTimeouts(hSession, 10000, 10000, 10000, 30000);   // 生成较慢, 超时放宽
+    // 记忆整理轮(effort=max)可能几十秒才吐第一个字节, 接收超时放宽到 3 分钟
+    g_Api.SetTimeouts(hSession, 10000, 10000, 10000, task->forceDeepThink ? 180000 : 30000);
 
     void* hConn = g_Api.Connect(hSession, L"api.deepseek.com", 443, 0);
     if (!hConn) {
@@ -1132,6 +1895,7 @@ unsigned __stdcall ChatThread(void* param) {
         g_Api.CloseHandleFn(hSession);
         free(task->images);
         free(task->texts);
+        free(task);   // 第两百零八轮: 这条早退少了 free, 断网时每轮泄漏约 1.2 KB
         return 0;
     }
 
@@ -1144,8 +1908,11 @@ unsigned __stdcall ChatThread(void* param) {
     // 思考开关仍是 thinking.type: 开思考 = 官方"深度思考搜索"(模型会多轮检索/开网页),
     // 关思考 = 普通联网搜索(模型自己决定搜不搜, 回答里带 url_citation 引用).
     const int nImg = CountChatImages(task);
-    ConsoleMsg("P2DS: request model=%s thinking=%d search=%d msgs=%d images=%d\n",
-               task->model, task->thinking ? 1 : 0, task->search ? 1 : 0, task->msgCount, nImg);
+    ConsoleMsg("P2DS: request model=%s thinking=%d search=%d msgs=%d images=%d fileid=%d effort=%s\n",
+               task->model, (task->forceDeepThink || task->thinking) ? 1 : 0, task->search ? 1 : 0,
+               task->msgCount, nImg,
+               (g_FileIdOn && !task->noImages) ? 1 : 0,
+               task->forceDeepThink ? "max" : (task->thinking ? "low" : "off"));
     for (int mi = 0; mi < task->msgCount; ++mi) {
         const char* im = MessageImage(task, mi);
         if (im[0]) {
@@ -1159,10 +1926,54 @@ unsigned __stdcall ChatThread(void* param) {
     }
     unsigned long tStart = GetTickCount();
     // 响应缓冲放堆上: 联网搜索一次可能回 20 次工具调用 + 摘要, 128 KB 栈缓冲会把 JSON 截断
-    char* resp = static_cast<char*>(malloc(kChatRespCap));
+    // 第两百零四轮: 多要 64 字节当哨兵. 读响应 / 解析路径只要写出 kChatRespCap,
+    // 这里会当场喊出来并指明偏了多少 —— 比等 ntdll 在别的线程上发现堆坏了早得多.
+    char* resp = static_cast<char*>(malloc(kChatRespCap + 64));
+    if (resp) memset(resp + kChatRespCap, 0xCD, 64);
     size_t respLen = 0;
     int status = 0;
     int msSend = 0, msFirst = 0, msBody = 0;   // 第九十轮: PostJson 回填的分段耗时, 打印在"请求结束"那行
+    // 第百九十九轮(流式): 开关在建任务时就定死(p2ds_stream), 这一轮不再变.
+    bool streamNow = task->stream;
+    SseState sse = {0, false};
+    InterlockedExchange(&g_ChatStreaming, streamNow ? 1 : 0);
+    // 每次真正发请求前都清空流式缓冲 —— 重试(服务端错误 / 图被拒 / 流式被拒)会重发,
+    // 不清就会把两次的正文拼在一起.
+    auto resetStream = [&]() {
+        g_ChatReply[0] = 0;
+        InterlockedExchange(&g_ReplyTruncated, 0);
+        g_ChatReasoning[0] = 0;
+        InterlockedExchange(&g_ChatReplyLen, 0);
+        InterlockedExchange(&g_ChatReasoningLen, 0);
+        sse.scan = 0;
+        sse.done = false;
+        respLen = 0;
+        if (resp) resp[0] = 0;
+    };
+    // 唯一的发请求出口: 非流式 = 老路径(Accept: application/json, 无 SSE 回调)
+    auto postChat = [&](const char* reqBody) -> int {
+        resetStream();
+        p2dscrash::SetStage("ChatThread: send + read (stream=%d)", streamNow ? 1 : 0);
+        const int st = PostRaw(hConn, L"/chat/completions", task->key, "application/json",
+                               reqBody, strlen(reqBody), resp, kChatRespCap, &respLen,
+                               &msSend, &msFirst, &msBody,
+                               streamNow ? L"text/event-stream" : L"application/json",
+                               streamNow ? &sse : nullptr);
+        // 第两百零四轮: 哨兵被改写 = 读包/解析路径写出了响应缓冲, 当场点名(别等堆在别的线程上爆)
+        for (size_t ci = 0; ci < 64; ++ci) {
+            if (static_cast<unsigned char>(resp[kChatRespCap + ci]) != 0xCD) {
+                ConsoleMsg("P2DS: HEAP GUARD: chat response buffer overrun at +%lu (cap %lu, read %lu, stream=%d)\n",
+                           static_cast<unsigned long>(ci),
+                           static_cast<unsigned long>(kChatRespCap),
+                           static_cast<unsigned long>(respLen), streamNow ? 1 : 0);
+                break;
+            }
+        }
+        p2dscrash::SetStage("ChatThread: response read (%lu B, http %d)",
+                            static_cast<unsigned long>(respLen), st);
+        p2dsheap::CheckStage("chat response read");
+        return st;
+    };
     if (!resp) {
         ChatFail("Out of memory allocating response buffer");
         goto done;
@@ -1179,14 +1990,34 @@ unsigned __stdcall ChatThread(void* param) {
         int attempt = 0;
         int parsed = 0;
         for (;;) {
-            char* body = BuildChatBody(task, nullptr, task->search);
+            p2dscrash::SetStage("ChatThread: build body");
+            char* body = BuildChatBody(task, nullptr, task->search, hConn);
             if (!body) {
                 ChatFail("Out of memory building chat request");
                 goto done;
             }
-            status = PostJson(hConn, L"/chat/completions", task->key, body, resp,
-                              kChatRespCap, &respLen, &msSend, &msFirst, &msBody);
+            status = postChat(body);
+            // 第百九十四轮: 请求体释放前后各看一次堆(worker 线程自己 free, 出问题当场钉住)
+            p2dsheap::CheckBlock(body, "chat body");
             free(body);
+            p2dscrash::SetStage("ChatThread: request sent, body freed");
+            p2dsheap::CheckStage("chat request");
+            // 第百九十轮: 服务端不认 file_id(图已过期/被删)时, 先把这个请求用到的 id 全部作废,
+            // 退回内联 base64 重发一次 —— 比"干脆一张图都不挂"划算得多. 连续两次不认就本进程关掉.
+            if (nImg > 0 && status == 400 && task->fileIdUsed > 0 && !task->forceInline) {
+                ConsoleMsg("P2DS: WARNING: file_id rejected (HTTP 400), retrying inline base64\n");
+                for (int mi = 0; mi < task->msgCount; ++mi) FileIdDrop(MessageImage(task, mi));
+                task->forceInline = true;
+                if (++g_FileIdRejects >= 2) {
+                    g_FileIdOn = false;
+                    ConsoleMsg("P2DS: WARNING: file_id disabled for this session after 2 rejections\n");
+                }
+                body = BuildChatBody(task, nullptr, task->search, hConn);
+                if (body) {
+                    status = postChat(body);
+                    free(body);
+                }
+            }
             // v0.6.0: 挂图请求被服务端拒绝(400/413/422, 例如模型不支持图像或图太大)时,
             // 去掉图片**重建请求**再发一次 —— 自动游玩不能因为"这张图没挂上"整轮失败
             // 退出. (旧实现 free(body) 之后还拿同一个指针重发: 悬垂 + 二次 free)
@@ -1194,12 +2025,25 @@ unsigned __stdcall ChatThread(void* param) {
                 ConsoleMsg("P2DS: WARNING: image request rejected (HTTP %d), retrying without images\n",
                            status);
                 task->noImages = true;
-                body = BuildChatBody(task, nullptr, task->search);
+                body = BuildChatBody(task, nullptr, task->search, hConn);
                 if (body) {
-                    status = PostJson(hConn, L"/chat/completions", task->key, body, resp,
-                                      kChatRespCap, &respLen, &msSend, &msFirst, &msBody);
+                    status = postChat(body);
                     free(body);
                 }
+            }
+            // 第百九十九轮: 服务端/网关不认流式(400/422 且一个 SSE 行都没收到)时退回非流式
+            // 重发一次; 连续两次就本进程关掉流式 —— 宁可没有打字机, 也不能整轮失败.
+            if (streamNow && (status == 400 || status == 422) && sse.scan == 0) {
+                ConsoleMsg("P2DS: WARNING: stream rejected (HTTP %d), retrying without streaming\n",
+                           status);
+                streamNow = false;
+                task->stream = false;
+                InterlockedExchange(&g_ChatStreaming, 0);
+                if (++g_StreamRejects >= 2) {
+                    InterlockedExchange(&g_StreamEnabled, 0);
+                    ConsoleMsg("P2DS: WARNING: streaming disabled for this session after 2 rejections\n");
+                }
+                continue;
             }
             // 服务端错误(HTTP 200 但没有 choices): 退避后重发, 最多 2 次
             if (status == 200 && !ReplyHasChoices(resp, respLen) && attempt < kMaxServerRetries) {
@@ -1221,20 +2065,40 @@ unsigned __stdcall ChatThread(void* param) {
                 continue;
             }
             // 2026-11-14: 整条回复只有工具调用标记(DSML)时重发一次(仅一次), 多半就正常了
-            parsed = (status == 200) ? ParseChatReply(resp, respLen, task->search) : 0;
+            parsed = (status == 200)
+                     ? (streamNow ? FinalizeStreamReply(resp, respLen, task->search, sse.done)
+                                  : ParseChatReply(resp, respLen, task->search))
+                     : 0;
+            // 第百九十九轮: 服务端/网关若无视 Accept 直接回了整份 JSON(不是 SSE),
+            // 流式解析什么都拿不到 —— 这时按非流式再解析一次, 别把一个好回复判成失败.
+            if (parsed == 0 && status == 200 && streamNow) {
+                parsed = ParseChatReply(resp, respLen, task->search);
+            }
+            // 第两百零四轮: 清洗/解析刚跑完就结一次账 —— 若是这段代码写坏的, 当场就能钉住
+            p2dscrash::SetStage("ChatThread: reply parsed (%d)", parsed);
+            p2dsheap::CheckStage("chat reply parsed");
             if (status == 200 && parsed == 2) {
                 ConsoleMsg("P2DS: reply was tool-call markup only - retrying once\n");
-                body = BuildChatBody(task, nullptr, task->search);
+                body = BuildChatBody(task, nullptr, task->search, hConn);
                 if (body) {
-                    status = PostJson(hConn, L"/chat/completions", task->key, body, resp,
-                                      kChatRespCap, &respLen, &msSend, &msFirst, &msBody);
+                    status = postChat(body);
                     free(body);
-                    parsed = (status == 200) ? ParseChatReply(resp, respLen, task->search) : 0;
+                    parsed = (status == 200)
+                     ? (streamNow ? FinalizeStreamReply(resp, respLen, task->search, sse.done)
+                                  : ParseChatReply(resp, respLen, task->search))
+                     : 0;
+            // 第百九十九轮: 服务端/网关若无视 Accept 直接回了整份 JSON(不是 SSE),
+            // 流式解析什么都拿不到 —— 这时按非流式再解析一次, 别把一个好回复判成失败.
+            if (parsed == 0 && status == 200 && streamNow) {
+                parsed = ParseChatReply(resp, respLen, task->search);
+            }
                 }
             }
             break;
         }
         if (status == 200) {
+            g_FileIdRejects = 0;   // 成功一次就把"连续被拒"计数清零(否则两次偶发 400 会永久关掉 file_id)
+            if (streamNow) g_StreamRejects = 0;   // 同上: 流式成功一次就清零
             if (parsed != 0) {
                 InterlockedExchange(&g_ChatState, 2);
             } else {
@@ -1254,16 +2118,24 @@ unsigned __stdcall ChatThread(void* param) {
     }
 
 done:
+    p2dscrash::SetStage("ChatThread: finishing");
     ConsoleMsg("P2DS: chat request finished (%lu ms total = send %d + first byte %d + body %d; "
                "resp %d B, state=%d)\n",
                GetTickCount() - tStart, msSend, msFirst, msBody,
                static_cast<int>(respLen), static_cast<int>(g_ChatState));
+    // 第百九十四轮: 响应缓冲在 free 之前必须是好的(worker 先置 state=2 再 free, 主线程可能已重发)
+    p2dsheap::CheckBlock(resp, "chat response");
     free(resp);
+    p2dscrash::SetStage("ChatThread: response freed");
+    p2dsheap::CheckStage("chat finish");
     g_Api.CloseHandleFn(hConn);
     g_Api.CloseHandleFn(hSession);
+    p2dscrash::SetStage("ChatThread: free task");
     free(task->images);
     free(task->texts);
     free(task);
+    p2dsheap::CheckStage("chat teardown");
+    p2dscrash::SetStage("ChatThread: idle");
     return 0;
 }
 
@@ -1783,6 +2655,58 @@ unsigned __stdcall FetchThread(void* param) {
 
 } // namespace
 
+// 第两百零八轮: 线程句柄退休. _beginthreadex 的句柄由调用方关, 以前每轮 Start*
+// 直接覆盖变量 ⇒ autoplay 一小时泄漏数百个内核对象.
+static void RetireHandle(HANDLE* h, const char* what) {
+    if (!h || !*h) return;
+    const DWORD w = WaitForSingleObject(*h, 200);
+    CloseHandle(*h);
+    *h = nullptr;
+    if (w != WAIT_OBJECT_0) {
+        ConsoleMsg("P2DS: WARNING: %s thread still running when a new one starts; old handle closed\n", what);
+    }
+}
+
+// ---- 空间资源回收(第两百零七轮, 玩家 m06075) ----
+// 把"这张图已经用不上了"交给回收线程(删服务端副本 + 删本地文件). 队列满时丢最旧的一条.
+// key = 删除请求要用的 API key(UI 侧的 g_Key); 空 key 时只删本地文件.
+void QueueScreenshotReclaim(const char* path, const char* key) {
+    if (!path || !path[0] || g_ReclaimStop) return;
+    const LONG head = g_ReclaimHead;
+    if (head - g_ReclaimTail >= P2DS_RECLAIM_MAX) {   // 满了: 丢最旧的一条(漏删由 TTL 兜底)
+        InterlockedExchange(&g_ReclaimTail, g_ReclaimTail + 1);
+        InterlockedIncrement(&g_ReclaimFail);
+    }
+    ReclaimItem* it = &g_ReclaimQueue[head % P2DS_RECLAIM_MAX];
+    snprintf(it->path, sizeof(it->path), "%s", path);
+    snprintf(it->key, sizeof(it->key), "%s", (key && key[0]) ? key : "");
+    InterlockedExchange(&g_ReclaimHead, head + 1);
+    // 回收线程是常驻的 —— 只有它自己收手退出了(留下了句柄)才关掉, 否则会变成两条线程
+    if (g_ReclaimThread && WaitForSingleObject(g_ReclaimThread, 0) == WAIT_OBJECT_0) {
+        CloseHandle(g_ReclaimThread);
+        g_ReclaimThread = nullptr;
+    }
+    if (!g_ReclaimThread) {
+        if (!LoadWinHttp()) return;
+        g_ReclaimThread = reinterpret_cast<HANDLE>(
+            _beginthreadex(nullptr, 0, &ReclaimThread, nullptr, 0, nullptr));
+        if (!g_ReclaimThread) ConsoleMsg("P2DS: WARNING: reclaim thread did not start\n");
+        else ConsoleMsg("P2DS: reclaim: worker started\n");
+    }
+}
+
+void SetScreenshotReclaimEnabled(bool on) {
+    InterlockedExchange(&g_ReclaimOn, on ? 1 : 0);
+}
+
+bool ScreenshotReclaimEnabled() {
+    return g_ReclaimOn != 0;
+}
+
+void ScreenshotReclaimStats(int* done, int* fail) {
+    if (done) *done = static_cast<int>(g_ReclaimDone);
+    if (fail) *fail = static_cast<int>(g_ReclaimFail);
+}
 bool StartVisionRequest(const char* key, const char* model, const char* imagePath,
                         const char* prompt) {
     if (!imagePath || !imagePath[0]) return false;
@@ -1800,6 +2724,7 @@ bool StartVisionRequest(const char* key, const char* model, const char* imagePat
     snprintf(task->imagePath, sizeof(task->imagePath), "%s", imagePath);
     snprintf(task->prompt, sizeof(task->prompt), "%s",
              (prompt && prompt[0]) ? prompt : "描述这张图片的内容");
+    RetireHandle(&g_VisionThread, "vision");
     g_VisionThread = reinterpret_cast<HANDLE>(
         _beginthreadex(nullptr, 0, &VisionThread, task, 0, nullptr));
     if (!g_VisionThread) {
@@ -1841,6 +2766,7 @@ bool StartFetchRequest(const char* key, const char* url) {
     memset(task, 0, sizeof(FetchTask));
     snprintf(task->key, sizeof(task->key), "%s", key ? key : "");
     snprintf(task->url, sizeof(task->url), "%s", url);
+    RetireHandle(&g_FetchThread, "fetch");
     g_FetchThread = reinterpret_cast<HANDLE>(
         _beginthreadex(nullptr, 0, &FetchThread, task, 0, nullptr));
     if (!g_FetchThread) {
@@ -1879,6 +2805,7 @@ bool StartConnectionTest(const char* key) {
         InterlockedExchange(&g_State, 0);
         return false;
     }
+    RetireHandle(&g_Thread, "test");
     g_Thread = reinterpret_cast<HANDLE>(
         _beginthreadex(nullptr, 0, &TestThread, copy, 0, nullptr));
     if (!g_Thread) {
@@ -1904,10 +2831,18 @@ const char* GetTestMessage() {
 bool StartChatRequest(const char* key, const char* model,
                       bool thinking, bool search,
                       const ChatMessage* messages, int messageCount,
-                      const char* imagePath) {
-    if (messageCount <= 0 || messageCount > 120 || !messages) return false;
+                      const char* imagePath, bool forceDeepThink) {
+    if (messageCount <= 0 || messageCount > P2DS_CHAT_MAX_MESSAGES || !messages) {
+        return false;
+    }
     if (InterlockedCompareExchange(&g_ChatState, 1, 0) != 0) return false;   // 已有请求在跑
     g_ChatReply[0] = 0;
+    InterlockedExchange(&g_ReplyTruncated, 0);   // 第两百一十七轮: 截断标志按请求计
+    // 第百九十九轮: 流式缓冲每次请求从零开始(思考窗口读的就是它)
+    g_ChatReasoning[0] = 0;
+    InterlockedExchange(&g_ChatReplyLen, 0);
+    InterlockedExchange(&g_ChatReasoningLen, 0);
+    InterlockedExchange(&g_ChatStreaming, 0);
     ChatTask* task = static_cast<ChatTask*>(malloc(sizeof(ChatTask)));
     if (!task) {
         InterlockedExchange(&g_ChatState, 0);
@@ -1921,6 +2856,8 @@ bool StartChatRequest(const char* key, const char* model,
     snprintf(task->model, sizeof(task->model), "%s",
              (model && model[0]) ? model : "deepseek-flash");
     task->thinking = thinking;
+    task->forceDeepThink = forceDeepThink;
+    task->stream = (g_StreamEnabled != 0);   // 第百九十九轮: 流式(服务端拒过就自动关)
     task->search = search;
     // v0.6.0 单跳看图: 记住要挂的图片路径(空串 = 纯文本请求). 真正读文件 +
     // base64 编码在工作线程的 BuildChatBody 里做, 这里只存路径, 不阻塞调用方.
@@ -1979,6 +2916,7 @@ bool StartChatRequest(const char* key, const char* model,
         }
     }
 
+    RetireHandle(&g_ChatThread, "chat");
     g_ChatThread = reinterpret_cast<HANDLE>(
         _beginthreadex(nullptr, 0, &ChatThread, task, 0, nullptr));
     if (!g_ChatThread) {
@@ -1999,8 +2937,77 @@ int PollChatState() {
     return s;
 }
 
+// 第两百零八轮: 只读查询(不消费终态).
+// ChatRequestPending: UI 在 BeginTurn 之前问"现在能不能发" —— 以前先 BeginTurn 再发,
+//   发不出去的那次会把正在飞的请求的待定轮次抹掉(PollChat 报 reply without pending turn).
+// PeekChatState: 绘制钩子的轮询用它先看一眼回复里有没有 <<CMD:>>, 有就交给服务器帧那条路径.
+bool ChatRequestPending() { return g_ChatState != 0; }
+
+int PeekChatState() { return static_cast<int>(g_ChatState); }
+
 const char* GetChatReply() {
     return g_ChatReply;
+}
+
+// 第两百一十七轮: 本轮回复是否达到输出上限(max_tokens)被截断 —— 读一次即清零.
+// 非流式的整段 JSON 与流式的最后一帧都带 finish_reason, 两处都已置位(见 FinishReasonIs).
+bool TakeChatReplyTruncated() {
+    return InterlockedExchange(&g_ReplyTruncated, 0) != 0;
+}
+
+// ===== 流式输出(2026-12-03, 第百九十九轮) =====
+// 主线程每帧读: 已经收到的正文 / 思考(不超过 cap-1; 0 = 还没到). 请求还在跑时它会
+// 一直变长(逐 delta 追加), 请求结束后照旧用 GetChatReply() 取清洗过的完整回复.
+static int CopyStreamBuf(const char* src, volatile LONG* len, char* out, int cap) {
+    if (!out || cap <= 1) return 0;
+    LONG n = *len;
+    if (n < 0) n = 0;
+    if (n > cap - 1) n = cap - 1;
+    memcpy(out, src, static_cast<size_t>(n));
+    out[n] = 0;
+    return static_cast<int>(n);
+}
+
+int CopyChatStream(char* out, int cap) {
+    return CopyStreamBuf(g_ChatReply, &g_ChatReplyLen, out, cap);
+}
+
+int CopyChatReasoning(char* out, int cap) {
+    return CopyStreamBuf(g_ChatReasoning, &g_ChatReasoningLen, out, cap);
+}
+
+// 本次请求是不是流式, 且还在跑(UI 只在此时画流式面板)
+// 正文已经收到的字节数(UI 用它判断"思考结束、开始出正文")
+int ChatStreamLength() { return static_cast<int>(g_ChatReplyLen); }
+
+bool ChatStreamLive() {
+    return g_ChatStreaming != 0 && g_ChatState == 1;
+}
+
+// p2ds_stream: 关掉 = 一律非流式(与 2026-12-02 之前的行为完全一致)
+void SetStreamEnabled(bool on) {
+    InterlockedExchange(&g_StreamEnabled, on ? 1 : 0);
+    if (!on) InterlockedExchange(&g_StreamRejects, 0);
+}
+
+bool StreamEnabled() {
+    return g_StreamEnabled != 0;
+}
+
+// ===== Files API 开关与统计(2026-12-03, 第百九十轮) =====
+// p2ds_fileid 变更时由 P2dsUI 调用; 关掉后所有附图一律内联 base64(旧行为).
+void SetFileIdUploadEnabled(bool on) {
+    g_FileIdOn = on;
+}
+
+bool FileIdUploadEnabled() {
+    return g_FileIdOn;
+}
+
+// 本进程累计: 上传次数 / 复用次数(状态行显示用)
+void FileIdStats(int* uploads, int* reuses) {
+    if (uploads) *uploads = g_FileIdUploads;
+    if (reuses) *reuses = g_FileIdReuses;
 }
 
 // 强制取消进行中的对话请求(2026-08-22, 用户要求 Clear 立即停止 AI 输出):
@@ -2029,42 +3036,68 @@ void CancelTestRequest() {
 // 再等待, 保证 FreeLibrary 时没有任何本模块线程在跑. 每个线程最多等
 // timeoutMs; 超时打 WARNING 并返回 false(此时继续卸载 = 线程访问已卸载代码 = 崩).
 bool WaitAllThreads(DWORD timeoutMs) {
+    // 回收线程是常驻的(队列空也不退出): 先让它收手, 否则它会一直活着
+    InterlockedExchange(&g_ReclaimStop, 1);
     bool allOk = true;
     if (g_Thread) {
         DWORD w = WaitForSingleObject(g_Thread, timeoutMs);
         if (w == WAIT_TIMEOUT) {
             ConsoleMsg("P2DS: WARNING: test thread did not exit in %lu ms\n", timeoutMs);
             allOk = false;
+        } else {
+            // 第两百零八轮: 只有真退出了才关句柄 —— 超时也关掉的话, 下一次 p2ds_exit
+            // 会看到空槽位直接放行, FreeLibrary 后线程仍在跑本模块代码.
+            CloseHandle(g_Thread);
+            g_Thread = nullptr;
         }
-        CloseHandle(g_Thread);
-        g_Thread = nullptr;
     }
     if (g_ChatThread) {
         DWORD w = WaitForSingleObject(g_ChatThread, timeoutMs);
         if (w == WAIT_TIMEOUT) {
             ConsoleMsg("P2DS: WARNING: chat thread did not exit in %lu ms\n", timeoutMs);
             allOk = false;
+        } else {
+            // 第两百零八轮: 只有真退出了才关句柄 —— 超时也关掉的话, 下一次 p2ds_exit
+            // 会看到空槽位直接放行, FreeLibrary 后线程仍在跑本模块代码.
+            CloseHandle(g_ChatThread);
+            g_ChatThread = nullptr;
         }
-        CloseHandle(g_ChatThread);
-        g_ChatThread = nullptr;
     }
     if (g_VisionThread) {
         DWORD w = WaitForSingleObject(g_VisionThread, timeoutMs);
         if (w == WAIT_TIMEOUT) {
             ConsoleMsg("P2DS: WARNING: vision thread did not exit in %lu ms\n", timeoutMs);
             allOk = false;
+        } else {
+            // 第两百零八轮: 只有真退出了才关句柄 —— 超时也关掉的话, 下一次 p2ds_exit
+            // 会看到空槽位直接放行, FreeLibrary 后线程仍在跑本模块代码.
+            CloseHandle(g_VisionThread);
+            g_VisionThread = nullptr;
         }
-        CloseHandle(g_VisionThread);
-        g_VisionThread = nullptr;
     }
     if (g_FetchThread) {
         DWORD w = WaitForSingleObject(g_FetchThread, timeoutMs);
         if (w == WAIT_TIMEOUT) {
             ConsoleMsg("P2DS: WARNING: fetch thread did not exit in %lu ms\n", timeoutMs);
             allOk = false;
+        } else {
+            // 第两百零八轮: 只有真退出了才关句柄 —— 超时也关掉的话, 下一次 p2ds_exit
+            // 会看到空槽位直接放行, FreeLibrary 后线程仍在跑本模块代码.
+            CloseHandle(g_FetchThread);
+            g_FetchThread = nullptr;
         }
-        CloseHandle(g_FetchThread);
-        g_FetchThread = nullptr;
+    }
+    if (g_ReclaimThread) {
+        DWORD w = WaitForSingleObject(g_ReclaimThread, timeoutMs);
+        if (w == WAIT_TIMEOUT) {
+            ConsoleMsg("P2DS: WARNING: reclaim thread did not exit in %lu ms\n", timeoutMs);
+            allOk = false;
+        } else {
+            // 第两百零八轮: 只有真退出了才关句柄 —— 超时也关掉的话, 下一次 p2ds_exit
+            // 会看到空槽位直接放行, FreeLibrary 后线程仍在跑本模块代码.
+            CloseHandle(g_ReclaimThread);
+            g_ReclaimThread = nullptr;
+        }
     }
     return allOk;
 }
@@ -2078,13 +3111,17 @@ void Shutdown() {
     // p2ds_exit 的 CmdExit 已预取消一次, 这里再取消是双保险(幂等).
     CancelTestRequest();
     CancelChatRequest();
+    InterlockedExchange(&g_ReclaimStop, 1);   // 回收线程: 让它把手上的这一条做完就走
     if (g_Thread) {
         DWORD w = WaitForSingleObject(g_Thread, 3000);   // 测试请求超时短(5s/8s), 取消后应秒退
         if (w == WAIT_TIMEOUT) {
             ConsoleMsg("P2DS: WARNING: test thread did not exit in 3s\n");
+        } else {
+            // 第两百零八轮: 只有真退出了才关句柄 —— 超时也关掉的话, 下一次 p2ds_exit
+            // 会看到空槽位直接放行, FreeLibrary 后线程仍在跑本模块代码.
+            CloseHandle(g_Thread);
+            g_Thread = nullptr;
         }
-        CloseHandle(g_Thread);
-        g_Thread = nullptr;
     }
     InterlockedExchange(&g_State, 0);
     g_Message[0] = 0;
@@ -2093,9 +3130,12 @@ void Shutdown() {
         DWORD w = WaitForSingleObject(g_ChatThread, 30000);   // 生成回复可能较慢
         if (w == WAIT_TIMEOUT) {
             ConsoleMsg("P2DS: WARNING: chat thread did not exit in 30s\n");
+        } else {
+            // 第两百零八轮: 只有真退出了才关句柄 —— 超时也关掉的话, 下一次 p2ds_exit
+            // 会看到空槽位直接放行, FreeLibrary 后线程仍在跑本模块代码.
+            CloseHandle(g_ChatThread);
+            g_ChatThread = nullptr;
         }
-        CloseHandle(g_ChatThread);
-        g_ChatThread = nullptr;
     }
     InterlockedExchange(&g_ChatState, 0);
     g_ChatReply[0] = 0;
@@ -2106,9 +3146,12 @@ void Shutdown() {
         DWORD w = WaitForSingleObject(g_VisionThread, 30000);
         if (w == WAIT_TIMEOUT) {
             ConsoleMsg("P2DS: WARNING: vision thread did not exit in 30s\n");
+        } else {
+            // 第两百零八轮: 只有真退出了才关句柄 —— 超时也关掉的话, 下一次 p2ds_exit
+            // 会看到空槽位直接放行, FreeLibrary 后线程仍在跑本模块代码.
+            CloseHandle(g_VisionThread);
+            g_VisionThread = nullptr;
         }
-        CloseHandle(g_VisionThread);
-        g_VisionThread = nullptr;
     }
     InterlockedExchange(&g_VisionState, 0);
     g_VisionReply[0] = 0;
@@ -2119,15 +3162,32 @@ void Shutdown() {
         DWORD w = WaitForSingleObject(g_FetchThread, 30000);
         if (w == WAIT_TIMEOUT) {
             ConsoleMsg("P2DS: WARNING: fetch thread did not exit in 30s\n");
+        } else {
+            // 第两百零八轮: 只有真退出了才关句柄 —— 超时也关掉的话, 下一次 p2ds_exit
+            // 会看到空槽位直接放行, FreeLibrary 后线程仍在跑本模块代码.
+            CloseHandle(g_FetchThread);
+            g_FetchThread = nullptr;
         }
-        CloseHandle(g_FetchThread);
-        g_FetchThread = nullptr;
     }
     InterlockedExchange(&g_FetchState, 0);
     g_FetchTitle[0] = 0;
     g_FetchBody[0] = 0;
     g_FetchBodyLen = 0;
     g_FetchErr[0] = 0;
+
+    // 回收线程(第两百零七轮): 它手上最多一条删除请求(连接/发送/接收各 5 秒超时),
+    // 收尾给 12 秒 —— 等不到就告警(此时继续卸载等于让线程跑在已卸载的代码上).
+    if (g_ReclaimThread) {
+        DWORD w = WaitForSingleObject(g_ReclaimThread, 12000);
+        if (w == WAIT_TIMEOUT) {
+            ConsoleMsg("P2DS: WARNING: reclaim thread did not exit in 12s\n");
+        } else {
+            // 第两百零八轮: 只有真退出了才关句柄 —— 超时也关掉的话, 下一次 p2ds_exit
+            // 会看到空槽位直接放行, FreeLibrary 后线程仍在跑本模块代码.
+            CloseHandle(g_ReclaimThread);
+            g_ReclaimThread = nullptr;
+        }
+    }
 }
 
 } // namespace p2dsnet

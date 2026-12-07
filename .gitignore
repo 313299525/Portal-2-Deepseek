@@ -18,6 +18,10 @@ backups/
 .tmp*/
 .tmp*.json
 
+# 开发文档 / 提示词系统不在本仓库(私有目录 Portal-2-Deepseek-private, 仓库外)
+# 防误放回: docs 根目录下的 md 不再提交(deepseek-api 子目录除外)
+/docs/*.md
+
 # DeepSeek 官方文档本地镜像(体积大, 且是他家版权内容; 用 docs/deepseek-api/fetch-docs.ps1 现场抓)
 docs/deepseek-api/zh-cn/
 docs/deepseek-api/en/

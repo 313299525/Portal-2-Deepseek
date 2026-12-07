@@ -48,6 +48,14 @@ void DrawMenuBar() {
     Color scBg = ScenePanelIsOpen() ? g_Pal.accent : g_Pal.idleFill;
     DrawRect(scX0, pty0, scX1, pty1, scHot ? setHover : scBg);
     DrawText(scX0 + S(14.0f), pty0 + S(4.0f), {255, 255, 255, 255}, "Scene");
+
+    // 准星面板入口(第百六十四轮): 贴在 Scene 左边, 开着时按钮常亮
+    const int crX1 = scX0 - S(6.0f);
+    const int crX0 = crX1 - S(92.0f);
+    bool crHot = InRect(g_MouseX, g_MouseY, crX0, pty0, crX1, pty1);
+    Color crBg = CrossPanelIsOpen() ? g_Pal.accent : g_Pal.idleFill;
+    DrawRect(crX0, pty0, crX1, pty1, crHot ? setHover : crBg);
+    DrawText(crX0 + S(8.0f), pty0 + S(4.0f), {255, 255, 255, 255}, "Crosshair");
 }
 
 void DrawCircleButton() {
@@ -145,12 +153,12 @@ void DrawPopup() {
         // 文字还是硬写 +22 / +26 的偏置, 玩家反馈 "flash 和 pro 的按钮长短不一").
         int fbX0 = 0, fbX1 = 0, pbX0 = 0, pbX1 = 0;
         GetModelRowGeom(px, fbX0, fbX1, pbX0, pbX1);
-        const int mdlTall = (GetFontTall && g_Font && g_Surface) ? GetFontTall(g_Surface, g_Font)
+        const int mdlTall = (GetFontTall && UiFont() && g_Surface) ? GetFontTall(g_Surface, UiFont())
                                                                 : S(20.0f);
         const char* mdlFTxt = "Flash";
         const char* mdlPTxt = "Pro (No Vision)";
-        int mdlFW = (g_Font && g_Surface) ? TextWidthFont(mdlFTxt, mdlTall) : 0;
-        int mdlPW = (g_Font && g_Surface) ? TextWidthFont(mdlPTxt, mdlTall) : 0;
+        int mdlFW = (g_Font && g_Surface) ? MeasureUiText(mdlFTxt, mdlTall) : 0;
+        int mdlPW = (g_Font && g_Surface) ? MeasureUiText(mdlPTxt, mdlTall) : 0;
         int mdlFX = fbX0 + S(10.0f), mdlPX = pbX0 + S(10.0f);
         if (mdlFW > 0 && mdlFW < (fbX1 - fbX0) - S(8.0f)) mdlFX = fbX0 + ((fbX1 - fbX0) - mdlFW) / 2;
         if (mdlPW > 0 && mdlPW < (pbX1 - pbX0) - S(8.0f)) mdlPX = pbX0 + ((pbX1 - pbX0) - mdlPW) / 2;
@@ -170,12 +178,12 @@ void DrawPopup() {
         {
             const bool keyEditing = (g_FocusField == 2);
             const char* keyTxt = keyEditing ? g_KeyEdit : (g_Key[0] ? P2DS_KEY_MASK : "");
-            const int keyTall = (GetFontTall && g_Font && g_Surface) ? GetFontTall(g_Surface, g_Font)
+            const int keyTall = (GetFontTall && UiFont() && g_Surface) ? GetFontTall(g_Surface, UiFont())
                                                                     : S(20.0f);
             const int keyInX0 = px + S(152.0f), keyInX1 = px + S(458.0f);   // 内框(与上面两层 DrawRect 一致)
             int keyX = px + S(160.0f);
             if (!keyEditing && keyTxt[0] && g_Font && g_Surface) {
-                const int keyW = TextWidthFont(keyTxt, keyTall);
+                const int keyW = MeasureUiText(keyTxt, keyTall);
                 if (keyW > 0 && keyW < (keyInX1 - keyInX0) - S(8.0f)) {
                     keyX = keyInX0 + ((keyInX1 - keyInX0) - keyW) / 2;
                 }
@@ -251,14 +259,14 @@ void DrawPopup() {
             // 第六十八轮: 百分比与下面 UI Color 行的 Default 按钮对齐(玩家要求), 居中到
             // 同一个按钮中轴; 极端字号下按钮矩形取不到宽度就退回轨道右侧老位置.
             {
-                const int volTall = (GetFontTall && g_Font && g_Surface) ? GetFontTall(g_Surface, g_Font)
+                const int volTall = (GetFontTall && UiFont() && g_Surface) ? GetFontTall(g_Surface, UiFont())
                                                                         : S(20.0f);
                 int volT0 = 0, volT1 = 0, volTY0 = 0, volTY1 = 0;
                 int volD0 = 0, volD1 = 0, volDY0 = 0, volDY1 = 0, volCyy = 0;
                 GetUiColorRowGeom(px, py, volT0, volT1, volTY0, volTY1,
                                   volD0, volD1, volDY0, volDY1, volCyy);
                 int volX = trackX1 + S(16.0f);
-                const int volW = (g_Font && g_Surface) ? TextWidthFont(volTxt, volTall) : 0;
+                const int volW = (g_Font && g_Surface) ? MeasureUiText(volTxt, volTall) : 0;
                 if (volW > 0 && volD1 > volD0) volX = volD0 + ((volD1 - volD0) - volW) / 2;
                 DrawText(volX, cyy - S(6.0f), {230, 230, 240, 255}, volTxt);
             }
@@ -296,8 +304,8 @@ void DrawPopup() {
             DrawRect(defX0, defY1 - defBd, defX1, defY1, g_Pal.accent);              // 下
             DrawRect(defX0, defY0, defX0 + defBd, defY1, g_Pal.accent);              // 左(封口)
             DrawRect(defX1 - defBd, defY0, defX1, defY1, g_Pal.accent);              // 右(封口)
-            const int defTall = (GetFontTall && g_Font && g_Surface) ? GetFontTall(g_Surface, g_Font) : S(20.0f);
-            const int defTw = (g_Font && g_Surface) ? TextWidthFont("Default", defTall) : 0;
+            const int defTall = (GetFontTall && UiFont() && g_Surface) ? GetFontTall(g_Surface, UiFont()) : S(20.0f);
+            const int defTw = (g_Font && g_Surface) ? MeasureUiText("Default", defTall) : 0;
             const int defInner = defX1 - defX0 - defBd * 2;
             int defTx = defX0 + defBd + S(2.0f);
             if (defTw > 0 && defTw <= defInner) defTx = defX0 + (defX1 - defX0 - defTw) / 2;
@@ -339,8 +347,8 @@ void DrawPopup() {
                 int cDefX0 = 0, cDefX1 = 0, cDefY0 = 0, cDefY1 = 0;
                 GetUiColorRowGeom(px, py, cTrack0, cTrack1, cTrackY0, cTrackY1,
                                   cDefX0, cDefX1, cDefY0, cDefY1, cCyy);
-                const int lblTall = (GetFontTall && g_Font && g_Surface) ? GetFontTall(g_Surface, g_Font) : S(20.0f);
-                const int lblW = (g_Font && g_Surface) ? TextWidthFont(toneLbl, lblTall) : S(42.0f);
+                const int lblTall = (GetFontTall && UiFont() && g_Surface) ? GetFontTall(g_Surface, UiFont()) : S(20.0f);
+                const int lblW = (g_Font && g_Surface) ? MeasureUiText(toneLbl, lblTall) : S(42.0f);
                 int lblX = cDefX0 + ((cDefX1 - cDefX0) - lblW) / 2;   // 与按钮中轴对齐
                 if (lblX < tX1 + S(10.0f)) lblX = tX1 + S(10.0f);      // 再挤也别压到浓淡数字
                 DrawText(lblX, tcyy - S(6.0f), {150, 152, 168, 255}, toneLbl);
@@ -435,6 +443,35 @@ void DrawPopup() {
                      "Update Prompts (refresh embedded files)");
         }
 
+        // 第两百一十六轮(玩家 m07810 "在设置界面加一个语言设置"): 语言栏 —— 与欢迎卡片上那排
+        // 按钮同一份词表、同一个 g_Lang; 点一下立刻换语言并落盘(几何见 GetLangRowGeom).
+        {
+            int lbX[P2DS_LANG_COUNT] = {0}, lbW[P2DS_LANG_COUNT] = {0};
+            int lbY0 = 0, lbY1 = 0;
+            GetLangRowGeom(px, py, lbX, lbW, lbY0, lbY1);
+            const int lbTall = (GetFontTall && UiFont() && g_Surface) ? GetFontTall(g_Surface, UiFont())
+                                                                   : S(20.0f);
+            DrawText(px + S(20.0f), lbY0 + (lbY1 - lbY0 - lbTall) / 2, {210, 210, 220, 255}, "Language:");
+            for (int k = 0; k < P2DS_LANG_COUNT; ++k) {
+                const bool on    = (k == g_Lang);
+                const bool ready = LangReady(k);
+                const bool hov   = InRect(g_MouseX, g_MouseY, lbX[k], lbY0, lbX[k] + lbW[k], lbY1);
+                HFont lf = (k != P2DS_LANG_EN && g_ChatFont) ? g_ChatFont : UiFont();
+                // 两百一十六轮之四第五改(玩家 m08081): 与欢迎卡片那排按钮同一套暖色, 不再是灰蓝块
+                DrawRect(lbX[k], lbY0, lbX[k] + lbW[k], lbY1,
+                         on ? (hov ? UiRgb(255, 220, 120, 252) : UiRgb(255, 206, 84, 252))
+                            : (ready ? (hov ? UiRgb(255, 255, 255, 248) : UiRgb(250, 244, 226, 240))
+                                     : UiRgb(46, 72, 102, 235)));
+                int tw = LangTextWidthApprox(kP2dsLangName[k], lbTall);
+                int tx = lbX[k] + (lbW[k] - tw) / 2;
+                if (tx < lbX[k] + S(4.0f)) tx = lbX[k] + S(4.0f);
+                DrawTextWith(lf, tx, lbY0 + (lbY1 - lbY0 - lbTall) / 2,
+                             on    ? Color{58, 30, 0, 255}
+                                   : (ready ? Color{16, 46, 78, 255} : Color{140, 164, 188, 220}),
+                             kP2dsLangName[k]);
+            }
+        }
+
         // Test 连接测试按钮; 测试中显示灰色禁用
         // 第六十八轮: 水平居中整个设置框(玩家要求), 几何与命中区共用 GetTestButtonGeom;
         // 文字也居中(原来写死 +40, 换成 "Testing..." 就偏了).
@@ -448,9 +485,9 @@ void DrawPopup() {
                                                : g_Pal.accent));
         {
             const char* tTxt = (g_TestState == 1) ? "Testing..." : "Test";
-            const int tTall = (GetFontTall && g_Font && g_Surface) ? GetFontTall(g_Surface, g_Font)
+            const int tTall = (GetFontTall && UiFont() && g_Surface) ? GetFontTall(g_Surface, UiFont())
                                                                    : S(20.0f);
-            const int tW = (g_Font && g_Surface) ? TextWidthFont(tTxt, tTall) : 0;
+            const int tW = (g_Font && g_Surface) ? MeasureUiText(tTxt, tTall) : 0;
             int tX = tx0 + S(12.0f);
             if (tW > 0 && tW < (tx1 - tx0) - S(8.0f)) tX = tx0 + ((tx1 - tx0) - tW) / 2;
             DrawText(tX, ty0 + S(6.0f), {255, 255, 255, 255}, tTxt);
@@ -463,7 +500,7 @@ void DrawPopup() {
         // 反馈共用一条状态行(左对齐), 保存成功时文字左侧多一个绿色小圆点 ——
         // 位置跟着 popH 走, 以后再往面板里加行也不会被压住。
         {
-            const int stTall = (GetFontTall && g_Font) ? GetFontTall(g_Surface, g_Font) : S(20.0f);
+            const int stTall = (GetFontTall && UiFont()) ? GetFontTall(g_Surface, UiFont()) : S(20.0f);
             const int stY = py + popH - S(76.0f);
             const bool saveShown = (g_SaveFeedbackUntil > GetTickCount64());
             if (saveShown) {
@@ -533,38 +570,62 @@ void SampleScreenMetrics() {
 // 欢迎页面(第百四十二轮, 玩家 m01291 "类似 sar 一样"): 每个版本第一次加载时出现一次 ——
 // 屏幕正中的**纯色**天蓝块(颜色固定, 不跟设置里的配色走, 玩家 m01620), 标题 + 版本 + 三行用法
 // 提示 + 加载时的异常提示(比如还没填 API key).
-// 任意键 / 鼠标键立刻关(GameWndProc 只清标记, 消息照常放行), 否则 5 秒自动消失.
+// 键盘按键立刻关(鼠标键不再关 —— 玩家 m07810 抱怨"点别处入口就没了"); 停留 5 秒, 再 1 秒淡出.
+// 卡片范围内的一切点击都归我们(见 UiSwallowsMousePoint / UiRebuildHitRects), 不会漏给底下的游戏按钮.
 // 显示与否由 Init 决定(见 P2dsUi_21_Init.inc), 这里只管画.
 // ============================================================================
+// 欢迎卡片上的更新提示句(表键与中文表里的条目一字不差, 见 P2dsLang_zh_fix.inc)
+static const char kPromptUpdateLine[] = "Embedded prompts may have changed - click Update to refresh them";
+
+// 欢迎卡片淡出(第两百一十六轮, 玩家 m07829): 只按比例缩 alpha, 色相与底色都不动.
+static Color WelcomeFade(Color c, int k) {
+    if (k >= 255) return c;
+    if (k <= 0) return Color{c.r, c.g, c.b, 0};
+    c.a = static_cast<unsigned char>(static_cast<int>(c.a) * k / 255);
+    return c;
+}
+
 void DrawWelcome() {
-    const int lineTall = (GetFontTall && g_Font && g_Surface) ? GetFontTall(g_Surface, g_Font)
+    const int lineTall = (GetFontTall && UiFont() && g_Surface) ? GetFontTall(g_Surface, UiFont())
                                                              : S(20.0f);
     const int lineGap  = lineTall + S(12.0f);   // 第百四十二轮: 卡片做大一点, 行距跟着放大
     const int pad      = S(30.0f);
 
+    // 第两百一十六轮(玩家 m07829 "时间到之后 1 秒淡出"): 停留 P2DS_WELCOME_SHOW_MS 之后,
+    // 透明度在 P2DS_WELCOME_FADE_MS 里线性降到 0; 有"提示词待更新"提示时卡片常驻, 不淡出.
+    int fadeK = 255;
+    if (!g_PromptUpdateNeeded) {
+        const ULONGLONG wnow = GetTickCount64();
+        if (wnow > g_WelcomeHideAt) {
+            const ULONGLONG over = wnow - g_WelcomeHideAt;
+            fadeK = (over >= P2DS_WELCOME_FADE_MS)
+                        ? 0 : 255 - static_cast<int>(over * 255 / P2DS_WELCOME_FADE_MS);
+        }
+    }
+
     char title[96];
     snprintf(title, sizeof(title), "P2DS %s", P2DS_VERSION_STR);
     char sub[192];
-    snprintf(sub, sizeof(sub), "Portal 2 DeepSeek assistant - this page shows once per version");
+    snprintf(sub, sizeof(sub), Tr("Portal 2 DeepSeek assistant - this page shows once per version"));
 
     char hint[3][224];
     if (g_VoiceKey[0]) {
         snprintf(hint[0], sizeof(hint[0]),
-                 "Talk to the AI: hold %s to speak, or type in the chat box", g_VoiceKey);
+                 Tr("Talk to the AI: hold %s to speak, or type in the chat box"), g_VoiceKey);
     } else {
         snprintf(hint[0], sizeof(hint[0]),
-                 "Talk to the AI: type in the chat box (a voice key can be bound in Settings)");
+                 Tr("Talk to the AI: type in the chat box (a voice key can be bound in Settings)"));
     }
     snprintf(hint[1], sizeof(hint[1]),
-             "Settings / model / voice key: click Settings on the menu bar (drag it to move)");
+             Tr("Settings / model / voice key: click Settings on the menu bar (drag it to move)"));
     snprintf(hint[2], sizeof(hint[2]),
-             "Sprite: p2ds_sprite 1 | 0 shows or hides it (same switch as the settings panel)");
+             Tr("Sprite: p2ds_sprite 1 | 0 shows or hides it (same switch as the settings panel)"));
 
     char warn[2][224];
     int warnN = 0;
     if (!g_Key[0]) {
         snprintf(warn[warnN++], sizeof(warn[0]),
-                 "No API key yet - open Settings and paste a DeepSeek key");
+                 Tr("No API key yet - open Settings and paste a DeepSeek key"));
     }
 
     // 卡片宽度按最长一行量出来(引擎字体宽度随分辨率/缩放变), 再夹到屏幕宽度以内
@@ -572,10 +633,22 @@ void DrawWelcome() {
     all[0] = title; all[1] = sub;
     all[2] = hint[0]; all[3] = hint[1]; all[4] = hint[2];
     for (int i = 0; i < warnN; ++i) all[5 + i] = warn[i];
+    int rowCount = 5 + warnN;
+    if (g_PromptUpdateNeeded) all[rowCount++] = Tr(kPromptUpdateLine);
     int maxW = 0;
+    // 语言栏也参与量宽(第两百一十四轮; 第两百一十五轮改成按语言数循环): 标签 + 每个语言一个按钮.
+    // 宽度按 LangTextWidthApprox 估 —— 非英文用 g_Font 量一定偏窄(切字), 见 02b_Lang.inc.
+    {
+        const char* label = Tr("Language:");
+        int need = ((g_Font && g_Surface) ? MeasureUiText(label, lineTall) : S(110.0f)) + S(18.0f);
+        for (int k = 0; k < P2DS_LANG_COUNT; ++k) {
+            need += LangTextWidthApprox(kP2dsLangName[k], lineTall) + S(26.0f) + S(10.0f);
+        }
+        if (need > maxW) maxW = need;
+    }
     if (g_Font && g_Surface) {
-        for (int i = 0; i < 5 + warnN; ++i) {
-            const int w = TextWidthFont(all[i], lineTall);
+        for (int i = 0; i < rowCount; ++i) {
+            const int w = MeasureUiText(all[i], lineTall);
             if (w > maxW) maxW = w;
         }
     }
@@ -586,7 +659,7 @@ void DrawWelcome() {
 
     // 版式(玩家 m01644): 标题独占一条更亮的浅蓝天带, 下画一条 2 px 白线分隔, 再是副标题与提示.
     const int headH    = pad + lineTall + S(4.0f);
-    const int rowsBelow = 4 + warnN;                   // 副标题 + 三行提示 + 警告
+    const int rowsBelow = 4 + warnN + 1 + (g_PromptUpdateNeeded ? 2 : 0);   // + 语言栏 + 更新提示行 + 按钮行
     int cardH = headH + S(16.0f) + lineGap * (rowsBelow - 1) + lineTall + pad;
     int x0 = (g_ScrW - cardW) / 2;
     int y0 = (g_ScrH - cardH) * 2 / 5;                 // 视觉中心略高于几何中心(约四成高)
@@ -594,39 +667,213 @@ void DrawWelcome() {
     if (x0 < margin) x0 = margin;
     if (y0 < margin) y0 = margin;
     const int x1 = x0 + cardW, y1 = y0 + cardH;
+    // 第两百一十六轮: 记下矩形 —— 输入侧靠它把落在卡片上的点击吞掉(见 UiSwallowsMousePoint)
+    g_WelcomeCardX0 = x0; g_WelcomeCardY0 = y0;
+    g_WelcomeCardX1 = x1; g_WelcomeCardY1 = y1;
 
-    // 玩家 m01620/m01644: 固定天蓝(不跟第六十三轮的 p2ds_color 主题走) + 一点透明 + 投影, 看起来轻一点.
-    const Color sky     = UiRgb(52, 152, 219, 188);    // 主体: 天蓝, 约 26% 透(玩家 m01707: 像天上一抹蓝)
-    const Color skyHead = UiRgb(74, 178, 240, 202);    // 标题带: 再亮一档, 比主体稍实一点好认字
-    const Color skyEdge = UiRgb(33, 108, 158, 188);    // 上下压边: 收住轮廓
-    DrawRect(x0 + S(9.0f), y0 + S(9.0f), x1 + S(9.0f), y1 + S(9.0f), UiRgb(0, 0, 0, 55));   // 投影(淡一点, 让它像浮着)
-    DrawRect(x0, y0, x1, y1, sky);
-    DrawRect(x0, y0, x1, y0 + headH, skyHead);
-    DrawRect(x0, y0 + headH, x1, y0 + headH + S(2.0f), UiRgb(255, 255, 255, 100));   // 分隔线跟着调亮, 半透明的块靠它立结构
+    // 玩家 m01620/m01644: 固定天蓝(不跟第六十三轮的 p2ds_color 主题走) + 投影.
+    // 第两百一十六轮之四(玩家 m08046 "透明度太大 容易透 同时字体稍微有点不太清楚 改成其他颜色的"):
+    // 主体/标题带压到接近不透明(alpha 236/248), 文字从白色改成深色 —— 白字压浅蓝本来就发虚.
+    // 玩家 m08069 "黑色太难看了 改成葡萄酒的那种深红色" ⇒ 深藏青换酒红; m08095 "改成橙色吧 还是
+    // 太深了" ⇒ 换橙并把底色提亮一档; m08438 "这次界面都变丑了 界面颜色先改回去 然后加深一点 字体
+    // 变成亮蓝色" ⇒ 底色退回原来那块天蓝再**加深一档**(主体 40,120,190 / 标题带 30,96,158 /
+    // 压边 16,62,108), 文字改**亮蓝** 150,222,255(副标题 110,196,244), 语言栏当前项仍是实白底,
+    // 异常行用亮暖黄 255,205,110(冷底上唯一能抢眼的暖色). 按钮(语言栏/立即更新)一律**暖色底 + 深色字**
+    // —— 玩家 m08081 "按钮是灰色的 不好看 换个颜色 同时不能和字体颜色相混合": 亮蓝只用于正文,
+    // 按钮上的字不给蓝, 两套颜色各管一摊.
+    const Color sky     = UiRgb(40, 120, 190, 236);    // 主体: 天蓝加深一档(亮蓝字才跳出来)
+    const Color skyHead = UiRgb(30, 96, 158, 248);     // 标题带: 比主体再深一档
+    const Color skyEdge = UiRgb(16, 62, 108, 240);     // 上下压边: 收住轮廓
+    const Color ink     = UiRgb(150, 222, 255, 255);   // 主文字: 亮蓝(标题/正文), 玩家 m08438 指定
+    const Color inkSub  = UiRgb(110, 196, 244, 255);   // 副标题与提示: 比正文暗一点
+    const Color inkWarn = UiRgb(255, 205, 110, 255);   // 异常提示: 亮暖黄(冷底上抢眼)
+    const Color inkChip = UiRgb(120, 205, 250, 255);   // 语言栏/按钮上的字
+    DrawRect(x0 + S(9.0f), y0 + S(9.0f), x1 + S(9.0f), y1 + S(9.0f), WelcomeFade(UiRgb(0, 0, 0, 55), fadeK));   // 投影(淡一点, 让它像浮着)
+    DrawRect(x0, y0, x1, y1, WelcomeFade(sky, fadeK));
+    DrawRect(x0, y0, x1, y0 + headH, WelcomeFade(skyHead, fadeK));
+    DrawRect(x0, y0 + headH, x1, y0 + headH + S(2.0f), WelcomeFade(UiRgb(255, 255, 255, 120), fadeK));   // 分隔线跟着调亮, 半透明的块靠它立结构
     const int bd = S(4.0f);
-    DrawRect(x0, y0, x1, y0 + bd, skyEdge);
-    DrawRect(x0, y1 - bd, x1, y1, skyEdge);
+    DrawRect(x0, y0, x1, y0 + bd, WelcomeFade(skyEdge, fadeK));
+    DrawRect(x0, y1 - bd, x1, y1, WelcomeFade(skyEdge, fadeK));
 
     int ty = y0 + pad;
-    DrawText(x0 + pad, ty, {255, 255, 255, 255}, title);
+    DrawText(x0 + pad, ty, WelcomeFade(ink, fadeK), title);
     ty = y0 + headH + S(16.0f);
-    DrawText(x0 + pad, ty, {228, 244, 255, 255}, sub);
+    DrawText(x0 + pad, ty, WelcomeFade(inkSub, fadeK), sub);
     ty += lineGap;
     for (int i = 0; i < 3; ++i) {
-        DrawText(x0 + pad, ty, {255, 255, 255, 255}, hint[i]);
+        DrawText(x0 + pad, ty, WelcomeFade(ink, fadeK), hint[i]);
         ty += lineGap;
     }
     for (int i = 0; i < warnN; ++i) {
-        DrawText(x0 + pad, ty, {255, 236, 168, 255}, warn[i]);
+        DrawText(x0 + pad, ty, WelcomeFade(inkWarn, fadeK), warn[i]);
         ty += lineGap;
     }
+    // 第两百一十四轮(玩家 m07684 "欢迎界面加一个语言栏选项 可以自己选语言"): 语言栏 ——
+    // 直接在这张卡片上切语言(不必回控制台敲 p2ds_lang); 非英文按钮固定用带对应字形的
+    // g_ChatFont 画, 否则英文模式下会变成方框. 第两百一十五轮(玩家 m07753)起按语言数循环:
+    // 日本語 / Русский 是预留槽位 —— 没有词表, 画成灰的, 点了只会打一行说明.
+    {
+        const char* label = Tr("Language:");
+        DrawText(x0 + pad, ty, WelcomeFade(ink, fadeK), label);
+        int bx = x0 + pad + ((g_Font && g_Surface) ? MeasureUiText(label, lineTall) : S(110.0f)) + S(18.0f);
+        const int chipH = lineTall + S(10.0f);
+        const int chipY = ty - S(4.0f);
+        for (int k = 0; k < P2DS_LANG_COUNT; ++k) {
+            const bool on = (k == g_Lang);
+            const bool ready = LangReady(k);
+            HFont f = (k != P2DS_LANG_EN && g_ChatFont) ? g_ChatFont : UiFont();
+            int tw = LangTextWidthApprox(kP2dsLangName[k], lineTall);
+            if (tw < S(46.0f)) tw = S(46.0f);
+            const int cw = tw + S(26.0f);
+            // 两百一十六轮之四第五改(玩家 m08081 "按钮是灰色的 不好看 换个颜色 同时不能和字体颜色相混合"):
+            // 按钮统一走**暖色**方块(当前=金 255,206,84 / 可用=米白 250,244,226 / 预留=暗板 46,72,102),
+            // 按钮上的字一律**深色**, 和卡片正文的亮蓝(150,222,255)彻底分开 —— 亮蓝只留给非按钮文字.
+            const bool hov = InRect(g_MouseX, g_MouseY, bx, chipY, bx + cw, chipY + chipH);
+            const Color bg = on ? WelcomeFade(hov ? UiRgb(255, 220, 120, 252) : UiRgb(255, 206, 84, 252), fadeK)
+                                : (ready ? WelcomeFade(hov ? UiRgb(255, 255, 255, 248) : UiRgb(250, 244, 226, 240), fadeK)
+                                         : WelcomeFade(UiRgb(46, 72, 102, 235), fadeK));
+            const Color fg = on ? WelcomeFade(UiRgb(58, 30, 0, 255), fadeK)
+                                : (ready ? WelcomeFade(UiRgb(16, 46, 78, 255), fadeK)
+                                         : WelcomeFade(UiRgb(140, 164, 188, 220), fadeK));
+            DrawRect(bx, chipY, bx + cw, chipY + chipH, bg);
+            DrawTextWith(f, bx + S(13.0f), ty + S(1.0f), fg, kP2dsLangName[k]);
+            g_LangBtnX0[k] = bx;
+            g_LangBtnX1[k] = bx + cw;
+            if (k == 0) g_LangBtnY0 = chipY;
+            g_LangBtnY1 = chipY + chipH;
+            bx += cw + S(10.0f);
+        }
+        ty += lineGap;
+    }
+    // 第两百一十三轮: 内嵌提示词更新提示 + "立即更新"按钮(命中判定见 WelcomeUpdateClicked)
+    if (g_PromptUpdateNeeded) {
+        DrawText(x0 + pad, ty, WelcomeFade(inkWarn, fadeK), Tr(kPromptUpdateLine));
+        ty += lineGap;
+        const int btnH = lineTall + S(14.0f);
+        int btnW = (g_Font && g_Surface ? MeasureUiText(Tr("Update now"), lineTall) : S(120.0f)) + S(40.0f);
+        // 非英文标签用 g_Font 量会偏窄(切字): 按字形估宽, 取两者较大值(第两百一十四/一十五轮)
+        {
+            const int approx = LangTextWidthApprox(Tr("Update now"), lineTall) + S(56.0f);
+            if (btnW < approx) btnW = approx;
+        }
+        const int bx = x0 + pad, by = ty;
+        // 两百一十六轮之四第五改: 和语言按钮同一套暖色(金底 + 深字), 深蓝底那版在深蓝卡片上像块补丁
+        const bool ubHov = InRect(g_MouseX, g_MouseY, bx, by, bx + btnW, by + btnH);
+        DrawRect(bx, by, bx + btnW, by + btnH,
+                 WelcomeFade(ubHov ? UiRgb(255, 220, 120, 252) : UiRgb(255, 206, 84, 252), fadeK));
+        DrawText(bx + S(20.0f), by + (btnH - lineTall) / 2, WelcomeFade(UiRgb(58, 30, 0, 255), fadeK), Tr("Update now"));
+        g_PromptBtnX0 = bx; g_PromptBtnY0 = by;
+        g_PromptBtnX1 = bx + btnW; g_PromptBtnY1 = by + btnH;
+    } else {
+        g_PromptBtnX1 = g_PromptBtnY1 = 0;   // 没有按钮时别让旧矩形继续吃点击
+    }
+
+    // 第两百一十六轮之三(玩家 m07995 "右上角加一个X关闭按钮 让玩家有自己的想法"):
+    // 和设置弹窗右上角那个 X 同一套画法/尺寸(S(30) 宽 S(22) 高), 跟着卡片一起淡出;
+    // 命中判定见 WelcomeCloseClicked —— 玩家自己关掉之后, 计时/键盘都不再是唯一出口.
+    {
+        const int cx0 = x1 - S(30.0f), cx1 = x1 - S(8.0f);
+        const int cy0 = y0 + S(10.0f), cy1 = y0 + S(32.0f);
+        const bool hov = InRect(g_MouseX, g_MouseY, cx0, cy0, cx1, cy1);
+        DrawRect(cx0, cy0, cx1, cy1,
+                 hov ? WelcomeFade(UiRgb(196, 62, 62, 245), fadeK)
+                     : WelcomeFade(UiRgb(18, 72, 112, 170), fadeK));
+        DrawSetColor(g_Surface, 255, 255, 255, fadeK);
+        DrawLine(g_Surface, cx0 + S(5.0f), cy0 + S(5.0f), cx1 - S(5.0f), cy1 - S(5.0f));
+        DrawLine(g_Surface, cx1 - S(5.0f), cy0 + S(5.0f), cx0 + S(5.0f), cy1 - S(5.0f));
+        g_WelcomeCloseX0 = cx0; g_WelcomeCloseY0 = cy0;
+        g_WelcomeCloseX1 = cx1; g_WelcomeCloseY1 = cy1;
+    }
+}
+
+// 欢迎卡片上的"立即更新"按钮(第两百一十三轮): 命中就跑既有的 UpdatePromptsFiles ——
+// 它会删掉旧运行时提示词/关卡描述并重新释放内嵌版, 同时把新指纹写回 settings.cfg.
+bool WelcomeUpdateClicked(int mx, int my) {
+    if (!g_PromptUpdateNeeded) return false;
+    if (g_PromptBtnX1 <= g_PromptBtnX0 || g_PromptBtnY1 <= g_PromptBtnY0) return false;
+    if (mx < g_PromptBtnX0 || mx > g_PromptBtnX1 || my < g_PromptBtnY0 || my > g_PromptBtnY1) return false;
+    ConsoleMsg("P2DS: prompts: update clicked on the welcome card\n");
+    UpdatePromptsFiles();
+    // 更新完提示词就不再常驻了; 从这一刻重新给满 P2DS_WELCOME_SHOW_MS, 让它照常淡出(别一秒内凭空消失)
+    g_WelcomeHideAt = GetTickCount64() + P2DS_WELCOME_SHOW_MS;
+    return true;
+}
+
+// 欢迎卡片右上角的 X(第两百一十六轮之三, 玩家 m07995 "让玩家有自己的想法"):
+// 命中只登记"要关", 由 UiFrameTick 在下一帧收起并把卡片/关闭按钮/语言栏/更新按钮的矩形一起清掉 ——
+// 不清就会留一块看不见却还在吃点击的区域(§2.99 已经踩过一次).
+bool WelcomeCloseClicked(int mx, int my) {
+    if (g_WelcomeCloseX1 <= g_WelcomeCloseX0 || g_WelcomeCloseY1 <= g_WelcomeCloseY0) return false;
+    if (mx < g_WelcomeCloseX0 || mx > g_WelcomeCloseX1) return false;
+    if (my < g_WelcomeCloseY0 || my > g_WelcomeCloseY1) return false;
+    // 只置标志, 真正收起放在 UiFrameTick: 这一下点击还要靠"卡片仍在显示"被吞掉,
+    // 否则点 X 的同时也把游戏按钮按了(同一帧里 g_WelcomeShow 一变, 吞点击那条路就失效).
+    g_WelcomeCloseRequested = true;
+    ConsoleMsg("P2DS: welcome: closed by the player\n");
+    return true;
+}
+
+// 欢迎卡片上的语言栏(第两百一十四轮, 玩家 m07684; 第两百一十五轮改成按语言数循环):
+// 命中就切语言并落盘, 卡片**不关** —— 立刻能看到整张卡片换语言的效果.
+// 返回 true 表示命中(调用方不要关卡片); 预留语言(没有词表)点了只打一行说明, 不切.
+bool WelcomeLangClicked(int mx, int my) {
+    if (g_LangBtnY1 <= g_LangBtnY0) return false;
+    if (my < g_LangBtnY0 || my > g_LangBtnY1) return false;
+    for (int k = 0; k < P2DS_LANG_COUNT; ++k) {
+        if (mx < g_LangBtnX0[k] || mx > g_LangBtnX1[k]) continue;
+        if (!LangReady(k)) {
+            ConsoleMsg("P2DS: lang: %s has no translation yet (slot %d is reserved) - nothing changed; "
+                       "fill its table and set kP2dsLangReady[%d] = true to enable it\n",
+                       LangName(k), k, k);
+            return true;   // 算命中: 别把卡片关掉, 玩家还能继续点别的
+        }
+        if (k == g_Lang) return true;   // 点的就是当前语言: 算命中, 但不改任何东西
+        // 先改内存里的编号(界面下一帧就换语言), 再同步 cvar: 回调 OnLangChanged 会重复一次同样的
+        // 赋值并落盘, 无害; 万一某个版本的回调没装上, 下面这条 SaveSettings 保证选择不丢.
+        g_Lang = k;
+        if (g_VarLang) {
+            char langBuf[8];
+            snprintf(langBuf, sizeof(langBuf), "%d", g_Lang);
+            SetVarString(g_VarLang, langBuf);
+        }
+        SaveSettings();
+        ConsoleMsg("P2DS: lang: %s (picked on the welcome card)\n", LangName(g_Lang));
+        return true;
+    }
+    return false;
 }
 
 void UiFrameTick() {
     SampleScreenMetrics();
-    if (g_WelcomeShow && GetTickCount64() >= g_WelcomeHideAt) g_WelcomeShow = false;
+    p2dsgel::TickLoadGuard();   // 第两百二十轮之八: 读档守门挂起后迟迟没进图就自己恢复
+    // 光标先采一次: 下面欢迎卡片的"悬停保活"要用同一帧的坐标(第两百一十六轮之四)
     if (GetCursorPosition) {
         GetCursorPosition(g_InputSystem, g_MouseX, g_MouseY);
+    }
+    // 第两百一十六轮之四(玩家 m08046 "鼠标放在界面上界面不应消失 重置时间"): 指针压在卡片上就
+    // 不当它是"看完了" —— 把计时推回满额, 离开之后再从头算 5 秒(正在读提示/挑语言时不会忽然淡出).
+    if (g_WelcomeShow && !g_WelcomeCloseRequested && !g_PromptUpdateNeeded &&
+        g_WelcomeCardX1 > g_WelcomeCardX0 && g_WelcomeCardY1 > g_WelcomeCardY0 &&
+        g_MouseX >= g_WelcomeCardX0 && g_MouseX <= g_WelcomeCardX1 &&
+        g_MouseY >= g_WelcomeCardY0 && g_MouseY <= g_WelcomeCardY1) {
+        g_WelcomeHideAt = GetTickCount64() + P2DS_WELCOME_SHOW_MS;
+    }
+    // 有"内嵌提示词待更新"时卡片一直留着(第两百一十三轮), 等玩家点按钮或按键关掉
+    // 第两百一十六轮(玩家 m07829): 停留 5 秒 + 淡出 1 秒之后才真正收起; 收起时把矩形清空,
+    // 否则那片看不见的区域还会继续吃点击. 之三: 玩家点 X 也是走到这里才收(见 WelcomeCloseClicked).
+    if (g_WelcomeShow && !g_PromptUpdateNeeded &&
+        GetTickCount64() >= g_WelcomeHideAt + P2DS_WELCOME_FADE_MS) {
+        g_WelcomeShow = false;
+    }
+    // 玩家点了右上角 X(第两百一十六轮之三): 到这里才真正收起, 并把所有属于卡片的矩形一起清掉
+    if (g_WelcomeShow && g_WelcomeCloseRequested) g_WelcomeShow = false;
+    if (!g_WelcomeShow) {
+        g_WelcomeCloseRequested = false;
+        g_WelcomeCardX0 = g_WelcomeCardY0 = g_WelcomeCardX1 = g_WelcomeCardY1 = 0;
+        g_WelcomeCloseX0 = g_WelcomeCloseY0 = g_WelcomeCloseX1 = g_WelcomeCloseY1 = 0;
+        g_LangBtnY0 = g_LangBtnY1 = 0;
+        g_PromptBtnX1 = g_PromptBtnY1 = 0;
     }
     // 每 2 秒核对一次游戏窗口过程: 引擎切分辨率/全屏时会把它换回自己的(玩家 m08730)
     static DWORD s_HookCheckTick = 0;
@@ -640,13 +887,16 @@ void UiFrameTick() {
     ChatScrollBarPoll();  // 第百四十三轮第三批: 滚动条拖动先跑, 卡片拖动看到 g_ChatScrollDrag 就让开
     ChatCardDragPoll();   // 第百四十三轮: 聊天卡片拖动(任何场景都能拖, 不依赖 ProcessInput 的菜单态)
     SpriteUiDragPoll();   // 第百五十五轮: 屏幕 UI 精灵的拖动(它压在所有面板上面, 所以先于面板吃点击)
-    SpriteUiPhysicsTick();   // 第百五十六轮: 甩出去之后的每帧物理(重力/反弹/摩擦/落地 Q 弹)
+    SpriteUiPhysicsTick();  // 第百五十六轮: 甩出去之后的每帧物理(重力/反弹/摩擦/落地 Q 弹)
+    SpriteBandFadeTick();   // 第百六十二轮: 每条带的不透明度按时间常数走向目标值(变暗快/变亮稍慢)
+    PotatoTick();           // 第两百二十四轮: 土豆枪嘴部光(有新正文才亮, 收尾写一次 0 把字节还给引擎)
     // 输入处理: 交互 UI 只在按钮可见场景; 对话输入框任何状态都响应(游玩中也能提问)
     if (g_ScrW > 0 && g_ScrH > 0) {
         // 第百三十三轮: 路线编辑器先跑 —— 它只吃落在自己面板里的点击, 并置一个一帧有效的标记,
         // 下面的 ProcessInput / PollChatInput 见到标记就跳过这一拍(面板外的点击照常生效)
         PathEditorPoll();
-        ScenePanelPoll();   // 第百五十三轮: 情境面板(与路线编辑器同序, 都是先吃自己面板里的点击)
+        ScenePanelPoll();
+    CrossPanelPoll();   // 第百六十四轮: 准星面板(与情境面板同序)   // 第百五十三轮: 情境面板(与路线编辑器同序, 都是先吃自己面板里的点击)
         if (ButtonsVisible()) {
             ProcessInput();
         }
@@ -661,7 +911,7 @@ void UiFrameTick() {
         snprintf(g_WelcomeSeen, sizeof(g_WelcomeSeen), "%s", P2DS_VERSION_STR);
         g_WelcomeShow   = true;
         g_WelcomeShowAt = GetTickCount64();
-        g_WelcomeHideAt = g_WelcomeShowAt + 5000;
+        g_WelcomeHideAt = g_WelcomeShowAt + P2DS_WELCOME_SHOW_MS;
         SaveSettings();   // 记下"这个版本看过了"
     }
 
@@ -674,22 +924,47 @@ void UiFrameTick() {
             DrawPopup();
         }
     }
+    // 第百六十一轮: 情境的区域盒子画在世界里(在对话浮层与所有面板之下).
+    // 内部自带闸门: 要么 p2ds_scene_zones 1, 要么情境面板正开着, 否则一笔不画.
+    DrawSceneZones();
+    // 第两百零三轮之二(玩家 m05449「控制台信息那么多 我压根没空看也看不见」): 堆体检失败时
+    // 把结论直接塞进聊天卡片并让它亮着 —— 玩家在游戏里就看得见, 不用回控制台翻.
+    {
+        char heapAlert[512];
+        if (p2dsheap::TakeAlert(heapAlert, sizeof(heapAlert))) {
+            AddChatLine(false, heapAlert);
+            g_ChatManualHidden = false;
+            g_LastChatTick = GetTickCount64();
+            ConsoleMsg("P2DS: heap alert queued to the chat card (file: crash\\heap_last.txt)\n");
+        }
+    }
     // 对话浮层: 任何状态都画(渐隐状态由内部处理)
-    DrawChatOverlay();
+    DrawChatOverlay();           // 第百九十九轮: 流式正文尾巴(挂在聊天卡片下方)
     DrawAsrBox();               // 语音输入悬浮框(v0.5.0): 录音/识别/结果, 独立于聊天浮层
     // 第百一十七轮(玩家 m04235): 精灵可能已经在引擎 UI 之前画过了(见 g_SpriteLayer),
     // 这里再画一次就会盖在 UI 上头 —— 只有那一拍没画过时才补画.
     // 第百二十二轮(m04922 HUD 出问题): 层级默认回到 0, 所以正常情况就是在这里画.
-    if (!g_SpriteDrawnThisPass) DrawWorldSprites();
+    // 3 = 补画: 这一笔在 HUD 之后(所以准星在它下面). UIPANELS 那一拍没画成时才走这里.
+    if (!g_SpriteDrawnThisPass) {
+        DrawWorldSprites();
+        g_SpriteDrawSrc = 3;
+        g_SpriteDrawnAt = GetTickCount64();
+    }
     DrawAutoHud();              // 自动游玩进度 HUD(v0.6.0): 阶段/批数/最近动作
     DrawBusyHud();              // 普通模式工作状态条(第九十一轮): 思考/读图/抓网页 + 秒数
+    DrawThinkingWindow();       // 第百九十九轮: 右上角思考窗口(流式思考内容, 请求结束立刻消失)
     if (g_WelcomeShow) DrawWelcome();   // 第百四十二轮: 每次加载后的欢迎卡片(几秒后自己消失)
     // 第百三十三轮: 路线编辑器最后画(压在其他浮层上面); 只在主菜单/暂停里出现
     if (ButtonsVisible()) DrawPathEditor();
-    if (ButtonsVisible()) DrawScenePanel();   // 第百五十三轮: 情境面板压在最上面
+    if (ButtonsVisible()) DrawScenePanel();
+    if (ButtonsVisible()) DrawCrossPanel();   // 第百六十四轮: 准星面板   // 第百五十三轮: 情境面板压在最上面
     // 第百五十五轮(玩家 m03406): 屏幕 UI 模式的精灵画在最后 —— 它要压在所有自绘面板上面,
     // 而且完全不走相机/投影/遮挡(主菜单里也照样看得见).
     if (g_SpriteUiMode) DrawSpriteUiLayer();
     // 第百五十六轮: 说话气泡压在最上面(世界模式挂在投影出来的矩形上, UI 模式挂在精灵头顶).
     DrawSpriteSayBubble();
+    EntLabelTick();        // 第百八十一轮: 每 200 ms 重选准星指着的实体
+    p2dmeta::OverlayGuardTick();   // 第百八十四轮: 给新出现的 overlay accessor 装自动修补(内部 500 ms 节流)
+    DrawEntLabel();        // 第百八十一轮: 客户端版 ent_text(类名 + 坐标贴在实体头顶)
+    DrawCrosshairMark();   // 自绘准星: 精灵压在 HUD 上时替引擎准星干活(玩家 m03091)
 }

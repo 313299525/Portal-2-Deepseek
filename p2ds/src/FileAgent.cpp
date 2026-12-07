@@ -2,10 +2,12 @@
 #include "FileAgent.hpp"
 #include "Console.hpp"
 #include "P2dsCrash.hpp"
+#include "P2dsHeap.hpp"
 
 #include <cctype>
 #include <cstdarg>
 #include <cstdio>
+#include <cstdlib>   // atoll / malloc(分页读取用)
 #include <cstring>
 #include <cwchar>
 
@@ -21,7 +23,11 @@ namespace {
 char g_FilesDir[MAX_PATH] = {0};   // p2ds_content\files\    (可读可写沙盒)
 char g_LevelDir[MAX_PATH] = {0};   // p2ds_content\level_description\ (只读)
 char g_ShotDir[MAX_PATH]  = {0};   // p2ds_content\screenshots\    (只读, <<SEE:>> 识图用)
-const size_t kMaxFileSize = 16384;   // v0.6.0: 8192 -> 16384, 与 P2dsUI 的 P2DS_LEVEL_DESC_MAX 同步
+const size_t kMaxFileSize = 16384;   // <<W:>> 单次写入上限(v0.6.0: 8192 -> 16384)
+// 第百九十一轮(玩家 m01998「模型读取的任何文件必须完完整整」): 读文件不再 16 KB 静默截断.
+// 128 KB 以内一次整份给出; 更大的按 32 KB 分段, 段尾写明还剩多少字节与下一条命令.
+const size_t kMaxReadWhole = 131072;   // 一次能读完的文件上限(128 KB)
+const size_t kReadPage     = 32768;    // 超过上限时每段 32 KB(边界落在 UTF-8 字符上)
 
 // <<SEE:>> 挂起(2026-08-23): 网络识别是异步的, 这里只登记待读图片;
 // P2dsUI 在 ProcessCommands 返回后取走(TakePendingSee), 启动视觉请求
@@ -35,6 +41,8 @@ char s_SeePendingName[80] = {0};
 void* g_EngineClient = nullptr;
 FnConsoleExec g_ConsoleExecChecked = nullptr;
 FnConsoleExec g_ConsoleExecUnchecked = nullptr;
+// 第两百二十轮之二(玩家 m08742): 引擎原始命令缓冲写入, 见 FileAgent.hpp 的 typedef
+FnEngineCbufAddText g_EngineCbufAddText = nullptr;
 FnScreenshotNameProvider g_ShotNameProvider = nullptr;   // 截图实际文件名提供者(2026-08-23)
 const size_t kMaxCmdLen = 512;     // 控制台命令文本长度上限
 
@@ -202,9 +210,13 @@ char s_LastExecCmd[kMaxCmdLen + 1] = {0};
 // IVEngineClient::ExecuteClientCmd 会在调用者线程就地 Cbuf_Execute, 于是换关的
 // 拆卸/重建被塞进了绘制帧中间. 第一次侥幸过去, 第二次换关稳定崩溃(玩家实机).
 // 现在 DoExec 只入队, 由 p2ds.cpp 的 GameFrame(服务器帧)取出执行; 另有一条兜底:
-// 排队超过 5 秒还没被服务器帧取走(主菜单/暂停时服务器帧不走), 渲染帧代为执行.
+// 排队没人取(主菜单/暂停时服务器帧根本不走)时由渲染帧代为执行.
 const int   kQueueSlots        = 8;
-const DWORD kStaleMs           = 5000;     // 排队超时 -> 渲染帧兜底执行
+const DWORD kStaleMs           = 5000;     // 服务器帧还活着时, 给它这么久来取(超时才由渲染帧接管)
+// 第两百二十轮之三(玩家 m08835「发命令要等上几秒」): 服务器帧心跳窗口.
+// 服务器帧 300 毫秒内走过一次 = 还活着, 兜底路径继续等 kStaleMs; 已经停了(主菜单/暂停/加载)
+// 就当场接管, 不再白等 5 秒 —— 实测那次 map 从入队到 LevelInit 用了约 5.4 秒, 全是这个等待.
+const DWORD kServerAliveMs     = 300;
 const DWORD kLevelChangeHoldMs = 30000;    // 换关保守等待, 超过就允许再发
 struct CmdSlot {
     char  text[kMaxCmdLen + 1];
@@ -215,6 +227,7 @@ CmdSlot s_Queue[kQueueSlots];
 SRWLOCK s_QueueLock = SRWLOCK_INIT;
 bool    s_LevelPending = false;            // 有一条换关命令在飞
 DWORD   s_LevelPendingTick = 0;
+volatile LONG s_LastServerDrain = 0;       // 服务器帧最近一次来取命令的时刻(GetTickCount)
 
 // 真正执行一条引擎命令(只能在引擎线程: 服务器帧, 或渲染帧兜底)
 void ExecNow(const char* cmd) {
@@ -224,13 +237,51 @@ void ExecNow(const char* cmd) {
     ConsoleMsg("P2DS: agent exec on %s thread: %s\n",
                p2dscrash::ThreadTag(), cmd);
     g_ConsoleExecUnchecked(g_EngineClient, cmd);
+    // 第百九十四轮: 引擎命令跑完就翻堆(崩前两发 agent exec 都落在 paint 线程)
+    p2dsheap::CheckStage("console exec");
+}
+
+// 第两百二十轮(玩家 m08652): 把命令交给引擎自己的命令缓冲区.
+// 与 ExecNow 的区别: ExecNow = ExecuteClientCmd, 会在**调用者线程就地 Cbuf_Execute**
+// (从绘制钩子里调它就是第两百零八轮那次换关崩溃的成因); 这里只写缓冲, 由引擎在主循环
+// 的帧边界自己执行 —— 主菜单/暂停时服务器帧不走也能生效.
+bool ExecViaBuffer(const char* cmd) {
+    if (!cmd || !cmd[0]) return false;
+    // 第两百二十轮之二(玩家 m08742): 先走引擎原始命令缓冲. ClientCmd(虚表 7)会过
+    // FCVAR_CLIENTCMD_CAN_EXECUTE 检查, map 直接被拒, 控制台原话:
+    //   FCVAR_CLIENTCMD_CAN_EXECUTE prevented running command: map
+    //   Unknown command "map"
+    // Cbuf_AddText 只把文本写进 Cbuf, 由引擎帧循环在没有任何插件栈帧时执行 ——
+    // 与 p2ds_exit 卸载走同一条已验证的通道(slot 0, 延迟 10 tick 约 0.15 秒).
+    if (g_EngineCbufAddText) {
+        p2dscrash::SetStage("agent cbuf: %s", cmd);
+        p2dscrash::Note("push to engine cbuf: %s", cmd);
+        ConsoleMsg("P2DS: agent handed to the engine command buffer: %s "
+                   "(Cbuf_AddText slot 0, +10 ticks)\n", cmd);
+        g_EngineCbufAddText(0, cmd, 10);
+        p2dsheap::CheckStage("console cbuf");
+        return true;
+    }
+    // 回退: 虚表 7 的 ClientCmd —— 只能跑带 FCVAR_CLIENTCMD_CAN_EXECUTE 的命令,
+    // map/changelevel/load 会被引擎拒掉, 所以这条只当缓冲通道解析失败时用.
+    if (!g_EngineClient || !g_ConsoleExecChecked) return false;
+    p2dscrash::SetStage("agent cmd: %s", cmd);
+    p2dscrash::Note("push to engine ClientCmd: %s", cmd);
+    ConsoleMsg("P2DS: WARNING: no Cbuf_AddText channel - handing \"%s\" to ClientCmd "
+               "(map/changelevel will be rejected by FCVAR_CLIENTCMD_CAN_EXECUTE)\n", cmd);
+    g_ConsoleExecChecked(g_EngineClient, cmd);
+    p2dsheap::CheckStage("console buffer");
+    return true;
 }
 
 // 是不是换关类命令(map / changelevel / changelevel2)
 bool IsLevelChangeCmd(const char* cmd) {
     const char* p = cmd;
     while (*p == 0x20 || *p == 0x09) ++p;
-    static const char* kNames[] = {"map", "changelevel2", "changelevel"};
+    // 第两百零二轮: load(读档)也会整张图换掉 —— 名单里原来没有它, 于是"上一次换关还没
+    // 完成"的串行化对 load 完全不生效; 玩家 m05081 那次崩溃的日志里就有一条 paint 线程上的
+    // load 516(超时兜底在绘制钩子里跑的).
+    static const char* kNames[] = {"map", "load", "changelevel2", "changelevel"};
     for (size_t i = 0; i < sizeof(kNames) / sizeof(kNames[0]); ++i) {
         const size_t len = strlen(kNames[i]);
         if (strncmp(p, kNames[i], len) == 0 &&
@@ -322,42 +373,140 @@ void AppendResult(char* out, size_t cap, const char* fmt, ...) {
     va_end(args);
 }
 
+// 把 "name#N" 拆成 name + 页号(N>=1). 没有后缀、或后缀不是纯数字时当普通文件名, page=1
+// (文件名里 " #"+数字 的组合我们不生成, 所以这个分隔符不会和真实文件名撞车)
+void SplitPageSuffix(const char* in, char* name, size_t nameCap, int* page) {
+    *page = 1;
+    snprintf(name, nameCap, "%s", in ? in : "");
+    char* hash = strrchr(name, '#');
+    if (!hash) return;
+    const char* d = hash + 1;
+    bool digits = (*d != 0);
+    for (const char* p = d; *p && digits; ++p) {
+        if (*p < '0' || *p > '9') digits = false;
+    }
+    const long long n = digits ? atoll(d) : 0;
+    if (digits && n >= 1 && n <= 100000) {
+        *page = static_cast<int>(n);
+        *hash = 0;
+    }
+}
+
+// 段边界: 原始偏移若落在 UTF-8 续字节(10xxxxxx)上就往后挪最多 3 字节,
+// 这样每段都是合法 UTF-8, 相邻段之间不重叠也不丢字节
+long long AlignPage(FILE* f, long long raw, long long size) {
+    if (raw <= 0) return 0;
+    if (raw >= size) return size;
+    if (fseek(f, static_cast<long>(raw), SEEK_SET) != 0) return raw;
+    for (int i = 0; i < 4 && raw + i < size; ++i) {
+        unsigned char c = 0;
+        if (fread(&c, 1, 1, f) != 1) return raw;
+        if ((c & 0xC0) != 0x80) return raw + i;
+    }
+    return raw;
+}
+
+// 把 [from,to) 写进 result: 头部说清总量/段号, 尾部给出下一段的命令
+void AppendPortion(char* result, size_t cap, FILE* f, const char* label,
+                   const char* name, const char* marker,
+                   long long size, long long from, long long to, int page, int pages) {
+    if (size <= 0) {
+        AppendResult(result, cap, "[%s %s 是空文件]\n", label, name);
+        return;
+    }
+    if (pages <= 1) {
+        AppendResult(result, cap, "[%s %s: 共 %lld 字节, 已全部给出]\n", label, name, size);
+    } else {
+        AppendResult(result, cap, "[%s %s: 共 %lld 字节, 本次第 %d/%d 段, 偏移 %lld..%lld]\n",
+                     label, name, size, page, pages, from, to);
+    }
+    const long long n = to - from;
+    // 一次回复里读多个文件时, 结果都挤在同一个缓冲里: 放不下就明说, 别让第二份被静默切掉
+    const size_t used = strlen(result);
+    if (used + static_cast<size_t>(n) + 512 > cap) {
+        AppendResult(result, cap,
+                     "[放不下: 这一段 %lld 字节, 缓冲只剩 %llu 字节. 别在一条回复里同时读多个文件, 单独再发一次这条命令]\n",
+                     n, static_cast<unsigned long long>(cap > used ? cap - used : 0));
+        return;
+    }
+    char* buf = static_cast<char*>(malloc(static_cast<size_t>(n) + 1));
+    if (!buf) {
+        AppendResult(result, cap, "[读取失败] 内存不足, 这一段 %lld 字节没读出来\n", n);
+        return;
+    }
+    if (fseek(f, static_cast<long>(from), SEEK_SET) != 0) {
+        free(buf);
+        AppendResult(result, cap, "[读取失败] 定位到偏移 %lld 失败\n", from);
+        return;
+    }
+    const size_t got = fread(buf, 1, static_cast<size_t>(n), f);
+    buf[got] = 0;
+    TruncateInvalidUtf8(buf);   // 文件本身可能不是合法 UTF-8, 别让整轮请求 400
+    AppendResult(result, cap, "%s\n", buf);
+    free(buf);
+    if (to < size) {
+        AppendResult(result, cap,
+                     "[还没读完: 这一段到字节 %lld, 还剩 %lld 字节. 读下一段发 %s%s#%d>>]\n",
+                     to, size - to, marker, name, page + 1);
+    }
+}
 void DoRead(const char* name, char* result, size_t cap) {
-    if (!ValidName(name)) {
+    char base[80];
+    int page = 1;
+    SplitPageSuffix(name, base, sizeof(base), &page);
+    if (!ValidName(base)) {
         AppendResult(result, cap, "[读取失败] 非法文件名: %s\n", name);
         return;
     }
     char path[MAX_PATH];
-    MakePath(name, path, sizeof(path));
+    MakePath(base, path, sizeof(path));
     FILE* f = fopen(path, "rb");
     if (!f) {
-        AppendResult(result, cap, "[读取失败] 文件不存在: %s\n", name);
+        AppendResult(result, cap, "[读取失败] 文件不存在: %s\n", base);
         return;
     }
-    char buf[kMaxFileSize];
-    size_t n = fread(buf, 1, sizeof(buf) - 1, f);
+    long long size = 0;
+    if (fseek(f, 0, SEEK_END) == 0) size = _ftelli64(f);
+    if (size < 0) size = 0;
+    long long from = 0;
+    long long to = size;
+    int pages = 1;
+    if (size > static_cast<long long>(kMaxReadWhole)) {
+        pages = static_cast<int>((size + static_cast<long long>(kReadPage) - 1) /
+                                 static_cast<long long>(kReadPage));
+        if (page > pages) page = pages;
+        from = AlignPage(f, static_cast<long long>(page - 1) * static_cast<long long>(kReadPage), size);
+        to = (page >= pages)
+                 ? size
+                 : AlignPage(f, static_cast<long long>(page) * static_cast<long long>(kReadPage), size);
+        if (to < from) to = size;
+    } else {
+        page = 1;   // 小文件忽略页号: 永远整份给出
+    }
+    AppendPortion(result, cap, f, "文件", base, "<<R:", size, from, to, page, pages);
     fclose(f);
-    buf[n] = 0;
-    TruncateInvalidUtf8(buf);   // 文件可能恰好满 8KB, 截断点避免劈开多字节字符
-    AppendResult(result, cap, "[文件 %s 的内容]\n%s\n", name, buf);
-    ConsoleMsg("P2DS: agent read %s (%d bytes)\n", name, static_cast<int>(n));
+    ConsoleMsg("P2DS: agent read %s (%lld of %lld bytes, page %d/%d)\n",
+               base, to - from, size, page, pages);
 }
 
 // 只读关卡描述: 文件名与地图名一致(如 sp_a1_intro1.txt).
 // 兼容: AI 可能漏写 .txt(如 <<RL:sp_a1_intro1>>), 无扩展名时自动补上再读取.
 void DoReadLevel(const char* name, char* result, size_t cap) {
+    char base[80];
+    int page = 1;
+    SplitPageSuffix(name, base, sizeof(base), &page);
     char fixed[80];
-    if (name && name[0]) {
-        size_t len = strlen(name);
-        if (len >= 5 && _stricmp(name + len - 4, ".bsp") == 0) {
+    if (base[0]) {
+        size_t len = strlen(base);
+        if (len >= 5 && _stricmp(base + len - 4, ".bsp") == 0) {
             // 2026-08-29: AI 可能直接拿元数据 level 当文件名(旧会话/旧日志里
             // level 曾带 .bsp 后缀), 剥掉再补 .txt——否则读 sp_a1_intro1.bsp.txt
             // 不存在. (g_CurLevelName 现在已统一剥 .bsp, 这是旧数据的双保险)
-            snprintf(fixed, sizeof(fixed), "%.*s.txt", static_cast<int>(len - 4), name);
-        } else if (len >= 4 && strcmp(name + len - 4, ".txt") == 0) {
-            snprintf(fixed, sizeof(fixed), "%s", name);        // 已带 .txt, 直接读
+            snprintf(fixed, sizeof(fixed), "%.*s.txt", static_cast<int>(len - 4), base);
+        } else if (len >= 4 && strcmp(base + len - 4, ".txt") == 0) {
+            snprintf(fixed, sizeof(fixed), "%s", base);        // 已带 .txt, 直接读
         } else {
-            snprintf(fixed, sizeof(fixed), "%s.txt", name);    // 缺扩展名, 补上
+            snprintf(fixed, sizeof(fixed), "%s.txt", base);    // 缺扩展名, 补上
         }
     } else {
         fixed[0] = 0;
@@ -373,13 +522,28 @@ void DoReadLevel(const char* name, char* result, size_t cap) {
         AppendResult(result, cap, "[读取失败] 关卡描述不存在: %s\n", name);
         return;
     }
-    char buf[kMaxFileSize];
-    size_t n = fread(buf, 1, sizeof(buf) - 1, f);
+    long long size = 0;
+    if (fseek(f, 0, SEEK_END) == 0) size = _ftelli64(f);
+    if (size < 0) size = 0;
+    long long from = 0;
+    long long to = size;
+    int pages = 1;
+    if (size > static_cast<long long>(kMaxReadWhole)) {
+        pages = static_cast<int>((size + static_cast<long long>(kReadPage) - 1) /
+                                 static_cast<long long>(kReadPage));
+        if (page > pages) page = pages;
+        from = AlignPage(f, static_cast<long long>(page - 1) * static_cast<long long>(kReadPage), size);
+        to = (page >= pages)
+                 ? size
+                 : AlignPage(f, static_cast<long long>(page) * static_cast<long long>(kReadPage), size);
+        if (to < from) to = size;
+    } else {
+        page = 1;   // 小文件忽略页号: 永远整份给出
+    }
+    AppendPortion(result, cap, f, "关卡", fixed, "<<RL:", size, from, to, page, pages);
     fclose(f);
-    buf[n] = 0;
-    TruncateInvalidUtf8(buf);
-    AppendResult(result, cap, "[关卡 %s 的描述]\n%s\n", fixed, buf);
-    ConsoleMsg("P2DS: agent read level desc %s (%d bytes)\n", fixed, static_cast<int>(n));
+    ConsoleMsg("P2DS: agent read level desc %s (%lld of %lld bytes, page %d/%d)\n",
+               fixed, to - from, size, page, pages);
 }
 
 // 识图(<<SEE:>>, 2026-08-23): 校验文件名 -> 在 screenshots\ 下定位图片.
@@ -542,7 +706,15 @@ bool DoExec(const char* cmd, char* result, size_t cap) {
     }
     bool repeated = (s_LastExecCmd[0] != 0 && strcmp(s_LastExecCmd, cmd) == 0);
     snprintf(s_LastExecCmd, sizeof(s_LastExecCmd), "%s", cmd);
-    AppendResult(result, cap, "[已执行控制台命令] %s\n", cmd);
+    // 第两百二十轮(玩家 m08652): 引擎命令只是**入队**, 回执必须说实话 —— 以前一律写
+    // "[已执行控制台命令]", 模型据此认定换关成功, 玩家却还停在主菜单.
+    if (strncmp(cmd, "p2ds_", 5) == 0) {
+        AppendResult(result, cap, "[已执行控制台命令] %s\n", cmd);
+    } else {
+        AppendResult(result, cap,
+                     "[已排队, 等引擎执行] %s\n"
+                     "(插件看不到引擎回执; 换关类命令要等服务器帧或下一帧, 不要重复发送)\n", cmd);
+    }
     // 截图命令特殊处理(2026-08-23): 把实际生成的文件名附进结果——重名会自动加
     // _1/_2 序号, 模型看不到控制台, 不知道真实名字, 后续 <<SEE:>> 会读错文件
     if (strncmp(cmd, "p2ds_screenshot", 15) == 0 && g_ShotNameProvider) {
@@ -810,15 +982,27 @@ bool QueueConsoleCmd(const char* cmd) {
 }
 
 int DrainConsoleCmds(int maxRun, bool onlyStale) {
+    // 服务器帧每帧都会来这里报到(哪怕队列是空的) —— 这条就是"服务器帧还活着"的心跳
+    if (!onlyStale) InterlockedExchange(&s_LastServerDrain, (LONG)GetTickCount());
     int ran = 0;
     while (ran < maxRun) {
         char cmd[kMaxCmdLen + 1] = {0};
         bool got = false;
+        bool toBuffer = false;
         const DWORD now = GetTickCount();
         AcquireSRWLockExclusive(&s_QueueLock);
         for (int i = 0; i < kQueueSlots; ++i) {
             if (!s_Queue[i].used) continue;
-            if (onlyStale && (now - s_Queue[i].tick) < kStaleMs) continue;
+            // 第两百零八轮: 兜底路径(绘制钩子)绝不**就地执行**换关类命令 —— 服务器帧停走时
+            // 在 EngineVGui::Paint 栈里跑 map/load/changelevel, 正是崩溃日志里那行
+            // "queued cmd executed from the paint hook ... load 516".
+            // 第两百二十轮(玩家 m08652): 但也不能一直跳过 —— 主菜单时服务器帧根本不走,
+            // map 就永远躺在队列里. 换关类命令交给引擎命令缓冲区(只写不执行), 由引擎自己跑.
+            // 第两百二十轮之三(玩家 m08835): 只有"服务器帧还活着"才值得等它 —— 以前不管
+            // 服务器帧死没死都等满 kStaleMs, 主菜单里就是白等 5 秒.
+            const bool serverAlive = ((DWORD)(now - (DWORD)s_LastServerDrain) < kServerAliveMs);
+            if (onlyStale && serverAlive && (now - s_Queue[i].tick) < kStaleMs) continue;
+            if (onlyStale && IsLevelChangeCmd(s_Queue[i].text)) toBuffer = true;
             snprintf(cmd, sizeof(cmd), "%s", s_Queue[i].text);
             s_Queue[i].used = false;
             s_Queue[i].text[0] = 0;
@@ -827,7 +1011,14 @@ int DrainConsoleCmds(int maxRun, bool onlyStale) {
         }
         ReleaseSRWLockExclusive(&s_QueueLock);
         if (!got) break;
-        ExecNow(cmd);
+        if (toBuffer) {
+            if (!ExecViaBuffer(cmd)) {
+                ConsoleMsg("P2DS: WARNING: cannot hand \"%s\" to the engine buffer "
+                           "(command channel missing), command dropped\n", cmd);
+            }
+        } else {
+            ExecNow(cmd);
+        }
         ++ran;
     }
     return ran;
@@ -876,6 +1067,10 @@ bool TakePendingSee(char* pathOut, size_t pathCap, char* nameOut, size_t nameCap
 
 void SetScreenshotNameProvider(FnScreenshotNameProvider fn) {
     g_ShotNameProvider = fn;
+}
+
+void SetEngineCbufAddText(FnEngineCbufAddText fn) {
+    g_EngineCbufAddText = fn;
 }
 
 void SetConsoleExec(void* engineClient, FnConsoleExec execChecked,
@@ -1010,6 +1205,9 @@ int ProcessCommands(const char* reply, char* result, size_t cap) {
             // 顶着这条警告), 实际动作是好的. 静默跳过.
             // 不动 count: 动作数由 ProcessAutoPlayActions 单独统计后并入 cmds
             // (P2dsUi_20_Public.inc:647 cmds += actionCmds), 这里再加会重复计数.
+        } else if (MatchMarker(line, "<<KEEP:") != nullptr) {
+            // 跨窗口保留截图(第百九十二轮): 由 P2dsUi 的 ProcessKeepMarkers 处理,
+            // 这里静默跳过 —— 否则每写一次 KEEP 就打一条 "unknown marker line".
         } else if (line[0] == 0x3c) {
             // 未知/写坏的标记行(v0.6.0): 一行都不执行, 但要在控制台留痕 ——
             // 否则玩家看到的只有"AI 说它切了图", 而控制台什么都没有.

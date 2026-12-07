@@ -105,15 +105,12 @@ void ReleaseLevelDescriptions(bool sync = false) {
                 ++kept;   // 已存在(可能被用户编辑过), 不覆盖
                 continue;
             }
-            f = fopen(path, "wb");
-            if (f) {
-                fwrite(kP2dsLevelFiles[i].content, 1, strlen(kP2dsLevelFiles[i].content), f);
-                fclose(f);
+            if (p2dsblob::WriteToFile(*kP2dsLevelFiles[i].blob, path)) {
                 ++written;
             } else {
                 ++failed;
-                ConsoleMsg("P2DS: WARNING: cannot write level desc %s (errno=%d)\n",
-                           kP2dsLevelFiles[i].name, errno);
+                ConsoleMsg("P2DS: WARNING: cannot write level desc %s\n",
+                           kP2dsLevelFiles[i].name);
             }
         }
         return;
@@ -156,16 +153,12 @@ void PollLevelWrite() {
             fclose(f);
             ++g_LevelWriteKept;
         } else {
-            f = fopen(path, "wb");
-            if (f) {
-                fwrite(kP2dsLevelFiles[g_LevelWriteNext].content, 1,
-                       strlen(kP2dsLevelFiles[g_LevelWriteNext].content), f);
-                fclose(f);
+            if (p2dsblob::WriteToFile(*kP2dsLevelFiles[g_LevelWriteNext].blob, path)) {
                 ++g_LevelWriteWritten;
             } else {
                 ++g_LevelWriteFailed;
-                ConsoleMsg("P2DS: WARNING: cannot write level desc %s (errno=%d)\n",
-                           kP2dsLevelFiles[g_LevelWriteNext].name, errno);
+                ConsoleMsg("P2DS: WARNING: cannot write level desc %s\n",
+                           kP2dsLevelFiles[g_LevelWriteNext].name);
             }
         }
         ++g_LevelWriteNext;
@@ -184,12 +177,8 @@ void PollLevelWrite() {
 void ReleaseAutoplayPrompt() {
     char path[MAX_PATH];
     snprintf(path, sizeof(path), "%s\\system_prompt_autoplay.txt", g_ContentDir);
-    FILE* f = fopen(path, "wb");
-    if (f) {
-        fwrite(kP2dsSystemPromptAutoplay, 1, strlen(kP2dsSystemPromptAutoplay), f);
-        fclose(f);
-    } else {
-        ConsoleMsg("P2DS: WARNING: cannot write autoplay prompt (errno=%d)\n", errno);
+    if (!p2dsblob::WriteToFile(kP2dsSystemPromptAutoplay, path)) {
+        ConsoleMsg("P2DS: WARNING: cannot write autoplay prompt\n");
     }
 }
 
@@ -207,15 +196,11 @@ void ReleaseRefDocs() {
     for (int i = 0; i < kP2dsRefFileCount; ++i) {
         char path[MAX_PATH];
         snprintf(path, sizeof(path), "%s\\%s", dir, kP2dsRefFiles[i].name);
-        FILE* f = fopen(path, "wb");
-        if (f) {
-            fwrite(kP2dsRefFiles[i].content, 1, strlen(kP2dsRefFiles[i].content), f);
-            fclose(f);
+        if (p2dsblob::WriteToFile(*kP2dsRefFiles[i].blob, path)) {
             ++written;
         } else {
             ++failed;
-            ConsoleMsg("P2DS: WARNING: cannot write ref doc %s (errno=%d)\n",
-                       kP2dsRefFiles[i].name, errno);
+            ConsoleMsg("P2DS: WARNING: cannot write ref doc %s\n", kP2dsRefFiles[i].name);
         }
     }
 }

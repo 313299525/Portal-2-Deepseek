@@ -31,6 +31,13 @@ void Install(const char* contentDir);
 // 卸载时恢复先前安装的处理器(尽力而为; 已写出的转储文件保留).
 void Shutdown();
 
+// 诊断(第两百一十八轮, 玩家 m08439「退出p2ds时游戏崩溃」): 把本 DLL 钉在进程里, 并让
+// Shutdown() 保留三层处理器 —— 只有这样才能抓到"插件卸载之后"的崩溃, 那时 handler 代码
+// 本来会随 DLL 一起消失. 一次性开关: 钉住之后引擎的 FreeLibrary 不再真正卸载, 热重载会二次
+// 初始化, 所以查完必须重开游戏.
+void SetPinMode(bool on);
+bool PinMode();
+
 // 把顶层未处理异常过滤器重新装回最顶层(被别的插件顶掉后抢回来).
 // 返回 true = 确实发现被别人顶掉并抢了回来(建议打一行日志).
 bool Rearm();

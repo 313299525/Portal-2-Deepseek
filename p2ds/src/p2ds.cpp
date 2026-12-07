@@ -29,6 +29,10 @@
 #include "P2dsCrash.hpp"
 #include "FileAgent.hpp"
 #include "P2dsUnlock.hpp"
+#include "P2dsGel.hpp"
+#include "P2dsRules.hpp"
+#include "P2dsHeap.hpp"
+#include "PlayerMeta.hpp"
 #include "Version.hpp"
 
 #include <cstdarg>
@@ -120,12 +124,21 @@ public:
         // 第七十二轮: 人数上限补丁可能在插件载入时打不全(server.dll 比插件晚加载), 每进一张图重试一次.
         // 第七十六轮: 按地图决定目标人数 —— 单人图(非 mp_coop*)保持 1 人, 否则引擎会判成多人模式(不能暂停).
         p2dsunlock::OnLevelInit(pMapName);
+        // 第百八十六轮: 凝胶补丁是全局的, 这里只读一次引擎那个 flag 打日志(这张图到底能不能喷)
+        p2dsgel::OnLevelInit(pMapName);
+        // 第百八十八轮: 叫醒 overlay guard 的扫描 —— 新图的 accessor 是进图之后才陆续建出来的
+        p2dmeta::OverlayGuardOnLevelInit();
+        // 第百九十四轮: 进图落地之后翻一次堆(读档/换图前那批写入的账到这里结一次)
+        p2dsheap::CheckStageNow("level init");
         // 第七十八轮: 换图后复位世界精灵(旧坐标/旧接口指针全部作废).
         // 第百五十七轮: 传地图名 —— 同一张图读档不走"坐标作废"那一条.
         p2dsui::SpriteOnLevelInit(pMapName);
         // 第百五十八轮(玩家 m01108): 同一张图重进(读档/回菜单再进来)也要让情境的触发计数从头算,
         // 否则 "进图摆一次坐标" 的情境在第二次进图时不会再跑.
         p2dsui::SceneOnLevelInit();
+        // 第两百零一轮: 换图后规则类会把"自动回血"重新设成 ON, 摔伤那边也是新规则对象 ——
+        // 这里把我们选的开关再压一次(回血关掉 / 摔伤钩子重装).
+        p2dsui::RulesOnLevelInit();
         ConsoleMsg("P2DS: map started: %s\n", pMapName);
         snprintf(g_CurMap, sizeof(g_CurMap), "%s", pMapName ? pMapName : "");
         p2dsui::SetGameState(true, true, g_CurMap);
@@ -139,7 +152,10 @@ public:
         p2dscrash::SetStage("GameFrame: PollChat(%s)", simulating ? "sim" : "paused");
         p2dsui::SetGameState(true, simulating, g_CurMap);
         p2dsui::PollChat();   // 每帧轮询 DeepSeek 回复(与绘制路径双路轮询, 幂等)
-        p2dsui::SceneTick(simulating);   // 情境: 条件求值 + 延迟动作, 排进下面那条命令通道
+        // 第两百零一轮: 摔伤钩子要"落地那一刻"的速度 —— 每帧记一次(摔伤关着时是空函数).
+        if (simulating) p2dsrules::Tick();
+        p2dsui::SceneTick(simulating);
+    p2dsui::SpriteRvProbeTick();   // 第百六十二轮: rvprobe 自动扫槽(每 400 ms 换一个虚表槽试)   // 情境: 条件求值 + 延迟动作, 排进下面那条命令通道
         // 第七十一轮: 控制台命令在**服务器帧**执行, 不在绘制帧的调用栈里执行.
         // 玩家实机: 连续两次由 AI 发起的 map, 第二次稳定崩溃 —— 因为换关的拆卸/
         // 重建被塞进了 EngineVGui::Paint 中间. 这里每帧最多执行一条.
@@ -151,6 +167,8 @@ public:
     void LevelShutdown() override {
         p2dscrash::Note("LevelShutdown: %s", g_CurMap);
         p2dscrash::SetStage("server: LevelShutdown");
+        // 第两百零二轮: 换关这一秒要逐个阶段结账, 用不受限频的那一档
+        p2dsheap::CheckStageNow("level shutdown");
         g_CurMap[0] = 0;
         p2dsui::SetGameState(false, false, nullptr);
         p2dsunlock::OnLevelShutdown();   // 第百一十五轮: 只记"地图未知", 不动任何数值
@@ -253,6 +271,10 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD ul_reason_for_call,
     case DLL_PROCESS_DETACH:
         // 第百二十六轮: 引擎卸插件时不一定先调 Unload, 这里补一次 vptr 还原.
         p2dsui::RestoreEngineHooksOnDetach();
+        // 第两百零八轮: 摔伤写在 server.dll 的 vt[62]、overlay guard 换进去的 accessor vptr
+        // 也指向本 DLL —— 引擎 FreeLibrary 之后再落地/删实体就跳到已卸载的内存.
+        p2dsrules::RemoveFallDamage();
+        p2dmeta::OverlayGuardShutdown();
         break;
     case DLL_THREAD_ATTACH:
     case DLL_THREAD_DETACH:

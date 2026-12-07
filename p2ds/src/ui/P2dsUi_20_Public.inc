@@ -84,6 +84,10 @@ void SetGameState(bool inLevel, bool simulating, const char* mapName) {
 
 // 情境系统(第百五十一轮): 引擎每帧回调的入口. 真正的求值在 14c 的匿名命名空间里,
 // 这里只做一层转发, 让 p2ds.cpp 不必知道 14c 内部的名字.
+void SpriteRvProbeTick() {
+    SpriteRvProbeTickInner();
+}
+
 void SceneTick(bool simulating) {
     SceneTickInner(simulating);
 }
@@ -97,6 +101,20 @@ void SceneOnLevelInit() {
     SceneResetRuntime();
     g_SceneLevelUs    = NowQpcUs();
     g_SceneNextEvalUs = 0;
+    // 第两百零六轮(玩家 m05907): 换关要给 autoplay 收尾 —— 上一关在飞的请求必须作废,
+    // 否则它算完动作照旧执行, 人已经在新关卡, 一起步位置就歪. 这里只置标志: LevelInit
+    // 还在引擎调用栈里, 对话状态与堆留给下一帧的 PollChat(HandleLevelSwitch)收拾.
+    g_LevelSwitchPending = true;
+}
+
+// 第两百零一轮(玩家 m04534): 回血 / 摔落伤害. 每次进图(含读档)都要跑一次:
+//   ① 规则类在 LevelInit 里把 player_regenerates_health 重新设成 ON
+//      (portal_gamerules.cpp:106-109), 玩家选"关回血"的话这里得再压一次;
+//   ② 换图后 g_pGameRules 是新建的对象, 摔伤打开时重装一次 —— 已经装好的会被
+//      InstallFallDamage 自己认出来(虚表槽已经是我们的函数), 不会重复打补丁.
+void RulesOnLevelInit() {
+    p2dsrules::ApplyRegen(g_RegenOn, g_RegenWait);
+    if (g_FallDamageOn) p2dsrules::InstallFallDamage(g_FallSafeSpeed, g_FallScale);
 }
 
 // 版面自检(第六十二轮): 把所有关键矩形的实际像素和"是否完整落在游戏窗口内"报出来.
@@ -137,7 +155,7 @@ void LogLayoutReport() {
     const bool hudFits = (hudNeed <= g_ScrW);
 
     ConsoleMsg("  layout: scale=%.3f font tall=%d base=%d\n", g_UIScale,
-               (g_Font && GetFontTall) ? GetFontTall(g_Surface, g_Font) : 0, g_FontBaseTall);
+               (g_Font && GetFontTall) ? GetFontTall(g_Surface, UiFont()) : 0, g_FontBaseTall);
     ConsoleMsg("  layout: bar=(%d,%d)-(%d,%d) fits=%d   popup=(%d,%d)-(%d,%d) fits=%d\n",
                g_BarX, g_BarY, barX1, barY1, barFits ? 1 : 0,
                px, py, popX1, popY1, popFits ? 1 : 0);
@@ -185,7 +203,7 @@ void PrintStatus() {
     }
     ConsoleMsg("  font: %u tall=%d base=%d scale=%.2f\n",
                g_Font,
-               (g_Font && GetFontTall) ? GetFontTall(g_Surface, g_Font) : 0,
+               (g_Font && GetFontTall) ? GetFontTall(g_Surface, UiFont()) : 0,
                g_FontBaseTall,
                g_UIScale);
     ConsoleMsg("  screen: %dx%d\n", g_ScrW, g_ScrH);
@@ -234,6 +252,10 @@ void PrintStatus() {
                g_CmdWait && g_CmdWait->m_bRegistered,
                g_CmdHold && g_CmdHold->m_bRegistered,
                g_CmdStop && g_CmdStop->m_bRegistered);
+    // 第两百二十轮之二(玩家 m08742): agent 的换关命令走这条通道, 解析失败会退回
+    // ClientCmd 并被 FCVAR_CLIENTCMD_CAN_EXECUTE 拦掉, 所以这里要能一眼看出来.
+    ConsoleMsg("  engine: cbuf_add_text=%s (agent console commands)\n",
+               g_CbufAddText ? "resolved" : "(missing - map/changelevel will be rejected)");
     ConsoleMsg("  screenshot: pending=%d last=%s\n", g_ScreenshotPending ? 1 : 0,
                g_ScreenshotLast[0] ? g_ScreenshotLast : "(none)");
     ConsoleMsg("  cvars: model=%d key=%d thinking=%d search=%d paintmode=%d autoplay=%d devmode=%d allowcmd=%d "
@@ -271,6 +293,43 @@ void PrintStatus() {
                    p2dsunlock::Mode(), p2dsunlock::Installed() ? 1 : 0,
                    p2dsunlock::TargetPlayers(), mpTxt);
     }
+    // 第百八十六轮: 凝胶总闸 —— engine_flag 是本次进图 CM_RegisterPaintMap 写进去的值(1 = 这张图能喷)
+    ConsoleMsg("  cvar gel: mode=%d patched=%d engine_flag=%d (developer switch, never saved; every map becomes paintable on the next map load)\n",
+               p2dsgel::Mode(), p2dsgel::Installed() ? 1 : 0, p2dsgel::EngineFlag());
+    // 第两百二十轮之八: 读档守门 —— armed=1 表示 load 已经指向我们的包装(读档前会先还原补丁)
+    ConsoleMsg("  cvar gel loadguard: mode=%d armed=%d suspended=%d (restores the paint patch before load; p2ds_gel_loadguard 0 = off)\n",
+               g_GelLoadGuard ? 1 : 0, GelLoadGuardArmed() ? 1 : 0, p2dsgel::Suspended() ? 1 : 0);
+    // 第百九十轮: file_id 通道(截图上传一次, 之后每轮只传 id) —— 关掉 = 老行为(每轮重发 base64)
+    {
+        int fidUp = 0, fidReuse = 0;
+        p2dsnet::FileIdStats(&fidUp, &fidReuse);
+        ConsoleMsg("  cvar fileid: mode=%d uploads=%d reused=%d (default on, never saved; any failure falls back to inline base64)\n",
+                   g_FileIdOn ? 1 : 0, fidUp, fidReuse);
+        // 第百九十四轮: 阶段边界翻堆(诊断堆破坏用, 默认开)
+        ConsoleMsg("  cvar heapcheck: mode=%d (default on, never saved; 0 turns it off)\n",
+                   p2dsheap::Enabled() ? 1 : 0);
+        // 第百九十三轮: 换场景后的静默时长(默认 1500, 硬门禁是 3000; 只为"试更短"留的口子)
+        // 第百九十九轮: 流式输出 + 思考窗口
+        ConsoleMsg("  cvar stream: mode=%d live=%d (default on, never saved; server rejection falls back to non-streaming)\n",
+                   p2dsnet::StreamEnabled() ? 1 : 0, p2dsnet::ChatStreamLive() ? 1 : 0);
+        ConsoleMsg("  cvar thinkwin: mode=%d (0 = never, 1 = pause menu only, 2 = always; default 2, never saved)\n",
+                   g_ThinkMode);
+        // 第两百零七轮: 空间资源回收(离开视野的截图连服务端副本一起删)
+        {
+            int recDone = 0, recFail = 0;
+            p2dsnet::ScreenshotReclaimStats(&recDone, &recFail);
+            ConsoleMsg("  cvar reclaim: mode=%d released=%d failed=%d (default on, never saved; 0 keeps every screenshot)\n",
+                       g_ReclaimOn ? 1 : 0, recDone, recFail);
+        }
+        // 第两百零一轮: 回血 / 摔伤(两条都持久化; 摔伤没装成会把原因写在方括号里)
+        ConsoleMsg("  cvar regen: mode=%d wait=%.2f s  [%s]\n",
+                   g_RegenOn ? 1 : 0, (double)g_RegenWait, p2dsrules::RegenNote());
+        ConsoleMsg("  cvar falldamage: mode=%d installed=%d safe=%.0f u/s scale=%.4f  [%s]\n",
+                   g_FallDamageOn ? 1 : 0, p2dsrules::FallDamageInstalled() ? 1 : 0,
+                   (double)g_FallSafeSpeed, (double)g_FallScale, p2dsrules::FallNote());
+        ConsoleMsg("  cvar ui_hold: %lu ms (default 1500; raise it to 3000 if the HUD rebuild ever breaks)\n",
+                   static_cast<unsigned long>(g_UiRebuildHoldMs));
+    }
     ConsoleMsg("  cvar uicolor: hue=%d (%s)  [0 red / 60 yellow / 120 green / 180 cyan / 230 blue]\n",
                g_UiHue, UiHueName(g_UiHue));
     ConsoleMsg("  console queue: %d pending (executed on the server frame)\n",
@@ -294,9 +353,10 @@ void PrintStatus() {
     ConsoleMsg("  asr box: state=%d audio=%dms latency=%dms note=%.80s\n",
                g_AsrBoxState, g_AsrBoxAudioMs, g_AsrBoxLatencyMs,
                g_AsrBoxNote[0] ? g_AsrBoxNote : "-");
-    ConsoleMsg("  level: name=%s brief=%d brief_sent_for=%s logged=%s\n",
+    ConsoleMsg("  level: name=%s brief=%d%s brief_sent_for=%s logged=%s\n",
                g_CurLevelName[0] ? g_CurLevelName : "-",
                g_LevelBrief ? 1 : 0,
+               g_AutoPlay ? " (auto-play: never attaches)" : "",
                g_LevelBriefLevel[0] ? g_LevelBriefLevel : "-",
                g_LevelLogLevel[0] ? g_LevelLogLevel : "-");
     ConsoleMsg("  draw stats (current 1s): traverse=%d match=%d draw=%d dropped=%d paintcalls=%d paintdraws=%d\n",
@@ -307,8 +367,8 @@ void PrintStatus() {
                g_ImeStatResult, g_ImeStatEndMsg, g_ImeStatCharMsg,
                g_ImeStatPollStr, g_ImeComposing ? 1 : 0);
     ConsoleMsg("  say_test: state=%d\n", g_ChatState);
-    ConsoleMsg("  chat overlay: lines=%d scroll=%d font=%u\n",
-               g_ChatLineCount, g_ChatScroll, g_ChatFont);
+    ConsoleMsg("  chat overlay: lines=%d dropped=%d scroll=%d font=%u\n",
+               g_ChatLineCount, g_ChatDropped, g_ChatScroll, g_ChatFont);
     ConsoleMsg("  chat history: turns=%d session=%s\n",
                p2dshist::TurnCount(),
                p2dshist::SessionFile()[0] ? p2dshist::SessionFile() : "(none)");
@@ -643,11 +703,66 @@ void ContinueToolRound(char* toolResult, const char* origReply, const char* logT
     ConsoleMsg("P2DS: agent round limit reached after %s (tool result recorded)\n", logTag);
 }
 
+// 空间资源回收(第两百零七轮, 玩家 m06075): 这张图还有没有人要 —— 窗口里任一轮次挂着它,
+// 或者它还在"重要截图"名单里(模型自己标过 <<KEEP:>>). 两处都没有才允许删.
+// 为什么必须再查一遍: 丢批时同一张图可能既在刚被丢掉的那批里, 又被更早的 KEEP 保着;
+// 数据层只负责报告"谁离开了视野", 删不删由这里按当前真实引用判断.
+static bool ImageStillNeeded(const char* path) {
+    if (!path || !path[0]) return false;
+    for (int i = 0; i < p2dshist::TurnCount(); ++i) {
+        const p2dshist::Turn* t = p2dshist::GetTurn(i);
+        if (t && t->image[0] && _stricmp(t->image, path) == 0) return true;
+    }
+    for (int i = 0; i < p2dshist::KeepCount(); ++i) {
+        if (_stricmp(p2dshist::KeepPath(i), path) == 0) return true;
+    }
+    return false;
+}
+
+// 把"已经离开视野"的截图交给网络层回收线程(删服务端副本 + 删本地文件).
+// 挂在 PollChat 的无条件路径上(那里一帧可能被调好几次, 幂等); 每次最多取 4 条,
+// 免得一次丢批把几十条一起塞进队列.
+#define P2DS_RECLAIM_PER_FRAME 4
+void PollScreenshotReclaim() {
+    int queued = 0;
+    for (int n = 0; n < P2DS_RECLAIM_PER_FRAME; ++n) {
+        const char* p = p2dshist::NextDroppedImage();
+        if (!p) break;
+        char path[MAX_PATH];
+        snprintf(path, sizeof(path), "%s", p);   // 环内那格随时可能被下一次登记覆盖, 先拷走
+        if (ImageStillNeeded(path)) continue;
+        p2dsnet::QueueScreenshotReclaim(path, g_Key);
+        ++queued;
+    }
+    if (queued > 0) ConsoleMsg("P2DS: reclaim: queued %d screenshot(s) for deletion\n", queued);
+}
+
 void PollChat() {
+    // 第两百零八轮: 含 <<CMD:>> 的回复不在绘制钩子里处理 —— 那条路径会同步等 shell 命令
+    // (最长 15 秒), 整机卡住. 交给 GameFrame 的轮询; 万一服务器帧一直不走, 5 秒后照旧处理
+    // (宁可卡一次, 不能把回复丢了).
+    static ULONGLONG s_PaintCmdDefer = 0;
+    if (g_PollInPaint && p2dsnet::PeekChatState() == 2 &&
+        strstr(p2dsnet::GetChatReply(), "<<CMD:") != nullptr) {
+        const ULONGLONG nowDefer = GetTickCount64();
+        if (s_PaintCmdDefer == 0) {
+            s_PaintCmdDefer = nowDefer;
+            ConsoleMsg("P2DS: chat reply carries <<CMD:>>; waiting for the server frame so the shell command does not freeze rendering\n");
+            return;
+        }
+        if (nowDefer - s_PaintCmdDefer < 5000) return;
+        s_PaintCmdDefer = 0;   // 5 秒还没等到: 照旧处理
+    } else {
+        s_PaintCmdDefer = 0;
+    }
+    // 第两百零六轮: 换关的第一件事 —— 作废上一关的请求/排队的插话, 再发起换关压缩轮.
+    // 放在最前面: 这一帧后面的 Poll* 都不该再看到上一关的在飞状态.
+    if (HandleLevelSwitch()) return;
     PollHoldQueue();
     PollWaitQueue();
     PollExitUnload();
     PollLevelWrite();      // 关卡描述后台补写(2026-08-29; 每帧最多 4 个, 幂等)
+    PollScreenshotReclaim();   // 第两百零七轮: 离开视野的截图交给回收线程删(每帧最多 4 条)
     PollAutoPlayWatch();
     PollPendingScreenshot();   // 截图异步写出轮询(无条件路径, 见 PollPendingScreenshot 注释)
     PollSnapPendingSend();     // Snap 延迟发送轮询(0.2s 后截图+发送, 2026-08-23)
@@ -663,10 +778,23 @@ void PollChat() {
         if (g_VoiceKey[0]) ApplyVoiceKeyBind(nullptr, g_VoiceKey);
     }
     if (g_ChatState != 1) {
+        // 第百九十八轮: UI 侧这个变量只该是 0(空闲) / 1(请求中). 终态(2/3)若残留在
+        // 这里, 任何"g_ChatState != 0 就是有请求在飞"的判断都会永久为真 —— 自动观察
+        // 静止不再截图就是这么坏掉的; 提前 return 的分支(笔记轮/工具轮上限)也靠这行兜住.
+        g_ChatState = 0;
         // 空闲门控(2026-08-22): Clear 强制停止后, 迟到的网络终态静默排空并复位——
         // 否则 p2dsnet 状态机卡在终态, 下次 StartChatRequest 报"已有请求在跑";
         // PollChatState 读到终态(2/3)会自动复位回 0
-        p2dsnet::PollChatState();
+        const int netState = p2dsnet::PollChatState();
+        // 第两百零六轮: 换关压缩在这里发起 —— 上一帧 HandleLevelSwitch 已经硬停, 但网络侧
+        // 的 g_ChatState 要等工作线程退出/终态被 PollChatState 复位才变 0(同一帧就 AskDeepSeek
+        // 必定撞 "a chat request is already running"). g_NotesForce 在 AskDeepSeek 里只生效一次,
+        // 所以这里失败也不会每帧重试.
+        // netState == 1 表示上一个工作线程还没退出去 —— 这时候 StartChatRequest 的 CAS 必败.
+        if (netState != 1 && g_AutoPlayLoop && !g_DevMode && g_NotesLevelChange && g_NotesForce &&
+            g_Key[0]) {
+            AskDeepSeek("", nullptr, false);
+        }
         PollQueuedInterject();   // v0.6.0: 排队的玩家插话在空闲帧立刻发出去
         return;
     }
@@ -674,7 +802,65 @@ void PollChat() {
     if (s == 1) return;
     g_ChatState = s;
     if (s == 2) {
+        // 第百九十四轮: 回复到手先翻一次堆 —— worker 刚 free 过 body/图片/文本
+        p2dsheap::CheckStage("chat reply");
         const char* reply = p2dsnet::GetChatReply();
+        if (g_NotesRound) {
+            // 笔记本轮(第百八十九轮): 回复是笔记, 不进对话历史、不执行动作;
+            // 存好后马上重新挂观察, 否则自动游玩会停在"等回复"状态不动
+            g_NotesRound = false;
+            // 第百九十二轮: 笔记最后可以写一行 DROPKEEP: 编号 指定删掉哪些保留图, 这行不属于笔记正文
+            ApplyDropKeep(reply);
+            static char notesClean[P2DS_NOTES_MAX + 1];
+            StripDropKeep(reply, notesClean, sizeof(notesClean));
+            // 第两百零六轮: 换关压缩盖住整个窗口, 常规整理只盖 DropBatch(); 覆盖多少由
+            // BuildNotesAsk 记在 g_NotesCovered 里 —— 笔记存盘时按它丢, 免得旧关的记忆留在窗口.
+            const int  coverTurns  = g_NotesCovered;
+            const bool levelSwitch = g_NotesLevelChange;
+            g_NotesCovered = 0;
+            g_NotesLevelChange = false;
+            const bool stored = p2dshist::CompleteTurnAsNotes(notesClean,
+                                                              coverTurns > 0 ? coverTurns : -1);
+            ConsoleMsg("P2DS: notes: %s (%d bytes, window %d turns, dropped %d, covered %d%s)\n",
+                       stored ? "stored" : "WARNING: no pending turn",
+                       static_cast<int>(strlen(notesClean)),
+                       p2dshist::TurnCount(), p2dshist::TurnsDropped(),
+                       coverTurns, levelSwitch ? ", level change" : "");
+            // 第百八十九轮(玩家 m01563 要求有反馈): 整理结果也进浮层, 别只在控制台
+            if (stored) {
+                char noteLine[256];
+                if (levelSwitch) {
+                    snprintf(noteLine, sizeof(noteLine),
+                             "[关卡切换] 上一关的记忆已压成一段笔记, 窗口回到 %d 轮, 开始观察新关卡…",
+                             p2dshist::TurnCount());
+                } else {
+                    snprintf(noteLine, sizeof(noteLine),
+                             "[记忆整理] 笔记已更新(%d 字节), 窗口回到 %d 轮, 继续观察…",
+                             static_cast<int>(strlen(notesClean)),
+                             p2dshist::TurnCount());
+                }
+                AddChatLine(false, noteLine);
+            } else {
+                AddChatLine(false, "[记忆整理] 没找到进行中的轮次, 笔记没保存");
+            }
+            // 手动路径(玩家 m01579「普通对话也要笔记保护」): 笔记存好后补发刚才暂存的问题
+            if (g_NotesDeferred) {
+                g_NotesDeferred = false;
+                if (stored) {
+                    AddChatLine(false, "[记忆整理] 完成, 现在回答你的问题…");
+                } else {
+                    g_NotesBypass = true;   // 没丢成 = 窗口还是满的, 这一轮别又去整理
+                    AddChatLine(false, "[记忆整理] 没存成, 先回答你的问题(这一轮会静默丢最旧一批)");
+                }
+                AskDeepSeek(g_NotesDeferredAsk,
+                            g_NotesDeferredImage[0] ? g_NotesDeferredImage : nullptr, false);
+                return;
+            }
+            if (g_AutoPlayLoop && !g_DevMode) AutoPlayWatchStart();
+            return;
+        }
+        // 第百九十二轮: 游玩 AI 自己判断这一轮的画面值不值得跨窗口保留(<<KEEP:说明>>)
+        if (reply && reply[0]) ProcessKeepMarkers(reply, g_ScreenshotDst);
         if (reply && reply[0]) {
             if (p2dshist::CompleteTurn(reply)) {
                 // (2026-08-29: "turn stored" 每轮一条已移除——会话名加载时打过,
@@ -686,18 +872,18 @@ void PollChat() {
             // 智能体文件命令: 执行文件读写, 结果作为新用户轮次自动追问模型.
             // 中间轮次(命令回复与工具结果)对用户透明: 只进历史不进浮层;
             // 最终回答(无命令)才显示.
-            char* toolResult = static_cast<char*>(malloc(32768));   // 堆: 工具结果缓冲(2026-08-24, 防 32KB 栈)
+            char* toolResult = static_cast<char*>(malloc(P2DS_TOOL_RESULT_CAP));   // 堆: 工具结果缓冲(2026-08-24, 防 32KB 栈)
             if (!toolResult) {
                 SayChat(reply);
                 ConsoleMsg("P2DS: out of memory for tool result\n");
                 return;
             }
-            int cmds = p2dsagent::ProcessCommands(reply, toolResult, 32768);
+            int cmds = p2dsagent::ProcessCommands(reply, toolResult, P2DS_TOOL_RESULT_CAP);
             // 2026-08-24: <<A:>> 动作协议(autoplay 方案 A)与 FileAgent 命令并列解析,
             // 结果追加在工具结果后面, 一起进入工具循环(对玩家透明)
             int actionCmds = ProcessAutoPlayActions(
                 reply, toolResult + strlen(toolResult),
-                32768 - static_cast<int>(strlen(toolResult)));
+                P2DS_TOOL_RESULT_CAP - static_cast<int>(strlen(toolResult)));
             cmds += actionCmds;
             // 网页抓取(2026-11-14): AI 想读某一页时输出 <<FETCH:url>>. 这一轮不进浮层,
             // 挂起工具循环; 正文回来后由 PollFetchStep 并进工具结果继续追问.
@@ -729,7 +915,7 @@ void PollChat() {
                 }
                 // 起不来(无 key / 已有抓取在跑): 把失败当工具结果继续问, 让 AI 换个办法
                 size_t cur = strlen(toolResult);
-                snprintf(toolResult + cur, 32768 - cur,
+                snprintf(toolResult + cur, P2DS_TOOL_RESULT_CAP - cur,
                          "[抓取失败] 抓不到 %s(API key 为空或已有抓取在进行)\n",
                          fetchUrl);
                 char origCopy[4096];
@@ -754,7 +940,7 @@ void PollChat() {
                     // 一次视觉 API, 结果入史让 AI 知道要请玩家把 Model 切到 Flash
                     // (2026-11-14: 识图模式并入 Flash, 只有 Pro 会走到这里)
                     size_t cur = strlen(toolResult);
-                    snprintf(toolResult + cur, 32768 - cur,
+                    snprintf(toolResult + cur, P2DS_TOOL_RESULT_CAP - cur,
                              "[识图失败] 当前模型(Pro)不接受图片输入, 看不了图. "
                              "请让玩家在设置里把 Model 切到 Flash 再让我看\n");
                     ConsoleMsg("P2DS: <<SEE:>> rejected (model has no vision)\n");
@@ -766,7 +952,7 @@ void PollChat() {
                 // 本轮消息上, 让模型自己看. 只有拿不到图 / 不是视觉模型才退回老两跳.
                 if (seePending && g_Key[0] && g_Vision && seePath[0]) {
                     const size_t seeCur = strlen(toolResult);
-                    snprintf(toolResult + seeCur, 32768 - seeCur,
+                    snprintf(toolResult + seeCur, P2DS_TOOL_RESULT_CAP - seeCur,
                              "[图片] %s 已经作为附图挂在本次消息里, "
                              "你自己看图回答, 不需要别人转述\n", seeName);
                     snprintf(seeAttach, sizeof(seeAttach), "%s", seePath);
@@ -786,7 +972,7 @@ void PollChat() {
                 } else {
                     if (seePending) {
                         size_t cur = strlen(toolResult);
-                        snprintf(toolResult + cur, 32768 - cur,
+                        snprintf(toolResult + cur, P2DS_TOOL_RESULT_CAP - cur,
                                  "[识图失败] 视觉通道不可用(API key 为空或已有识图请求在跑)\n");
                     }
                     ConsoleMsg("P2DS: agent round: %d commands (silent)\n", cmds);
@@ -878,9 +1064,29 @@ void PollChat() {
             p2dshist::CancelPending();
             ConsoleMsg("P2DS: chat request returned empty reply\n");
         }
+        // 第百九十八轮(回归取证): 成功终态用完就回空闲. 以前 UI 这个变量停在 2
+        // 直到 Clear/Stop/切模式, 于是任何 "g_ChatState != 0 = 有请求在飞" 的判断
+        // 都永久为真 —— 自动观察就是这么被挡死的(静止多久都不截图). 若这一轮
+        // 里已经又发起了新请求(工具循环/观察), g_ChatState 已是 1, 这里不动它.
+        if (g_ChatState == s) g_ChatState = 0;
     } else {
+        // 第百八十九轮修(2026-12-03): 笔记轮失败也必须复位这个标志 ——
+        // 否则下一次回复(可能是玩家手打的)会被当成笔记存掉: 正文消失 + 窗口白丢 32 轮
+        const bool notesFailed = g_NotesRound;   // 这条失败的是"整理记忆"吗? 决定浮层提示
+        g_NotesRound = false;
+        // 第两百零六轮: 换关压缩失败也把这两个标志收掉, 否则下一轮整理会被当成跨关口径
+        g_NotesLevelChange = false;
+        g_NotesCovered = 0;
         p2dshist::CancelPending();
         ConsoleMsg("P2DS: chat request failed: %s\n", p2dsnet::GetChatReply());
+        if (notesFailed && g_NotesDeferred) {   // 整理失败但玩家的话还等着: 先答, 别让它烂在暂存里
+            g_NotesDeferred = false;
+            g_NotesBypass = true;
+            AddChatLine(false, "[记忆整理] 失败, 先回答你的问题(这一轮会静默丢最旧一批)");
+            AskDeepSeek(g_NotesDeferredAsk,
+                        g_NotesDeferredImage[0] ? g_NotesDeferredImage : nullptr, false);
+            return;
+        }
         // 2026-08-29+: autoplay 中请求失败 -> 结束自动游玩并把错误显示给玩家——
         // 旧版失败只打控制台, autoplay 输入框仍锁定(ChatBusy 含 g_AutoPlayLoop),
         // 玩家不知道失败、也无法操作, 只能按 Stop 猜; 现在自动退出并解锁,
@@ -892,6 +1098,10 @@ void PollChat() {
                      p2dsnet::GetChatReply());
             StopAutoPlay();
             AddChatLine(false, errMsg);
+            if (notesFailed) {
+                AddChatLine(false, "[记忆整理] 这一轮整理失败, 笔记没保存(窗口没丢轮次);"
+                                   " 重新开始自动游玩会在下一次窗口满时再试");
+            }
         }
     }
 }
@@ -912,17 +1122,17 @@ void PollVisionStep() {
     if (s == 1) return;               // 请求中
     g_WaitingVision = false;
 
-    char* toolResult = static_cast<char*>(malloc(32768));   // 堆(2026-08-24, 防 32KB 栈)
+    char* toolResult = static_cast<char*>(malloc(P2DS_TOOL_RESULT_CAP));   // 堆(2026-08-24, 防 32KB 栈)
     if (!toolResult) {
         SayChat(g_WaitingOrigReply[0] ? g_WaitingOrigReply : "(识图结果处理失败)");
         ConsoleMsg("P2DS: out of memory for vision tool result\n");
         return;
     }
-    snprintf(toolResult, 32768, "%s", g_WaitingToolResult);
+    snprintf(toolResult, P2DS_TOOL_RESULT_CAP, "%s", g_WaitingToolResult);
     if (s == 2) {
         const char* desc = p2dsnet::GetVisionReply();
         size_t cur = strlen(toolResult);
-        snprintf(toolResult + cur, 32768 - cur,
+        snprintf(toolResult + cur, P2DS_TOOL_RESULT_CAP - cur,
                  "[截图 %s 的描述]\n%s\n",
                  g_WaitingSeeName[0] ? g_WaitingSeeName : "(unnamed)",
                  (desc && desc[0]) ? desc : "(空描述)");
@@ -931,7 +1141,7 @@ void PollVisionStep() {
     } else {
         const char* err = p2dsnet::GetVisionReply();
         size_t cur = strlen(toolResult);
-        snprintf(toolResult + cur, 32768 - cur,
+        snprintf(toolResult + cur, P2DS_TOOL_RESULT_CAP - cur,
                  "[识图失败] 视觉模型未能读取图片: %s\n",
                  (err && err[0]) ? err : "unknown error");
     }
@@ -997,19 +1207,19 @@ void PollFetchStep() {
     if (s == 1) return;              // 请求中
     g_WaitingFetch = false;
 
-    char* toolResult = static_cast<char*>(malloc(32768));   // 堆(正文最长 24 KB + 包装)
+    char* toolResult = static_cast<char*>(malloc(P2DS_TOOL_RESULT_CAP));   // 堆(正文最长 24 KB + 包装)
     if (!toolResult) {
         SayChat(g_WaitingOrigReply[0] ? g_WaitingOrigReply : "(网页抓取结果处理失败)");
         ConsoleMsg("P2DS: out of memory for fetch tool result\n");
         g_WaitingFetchUrl[0] = 0;
         return;
     }
-    snprintf(toolResult, 32768, "%s", g_WaitingToolResult);
+    snprintf(toolResult, P2DS_TOOL_RESULT_CAP, "%s", g_WaitingToolResult);
     if (s == 2) {
         const char* title = p2dsnet::GetFetchTitle();
         const char* body = p2dsnet::GetFetchBody();
         const size_t cur = strlen(toolResult);
-        snprintf(toolResult + cur, 32768 - cur,
+        snprintf(toolResult + cur, P2DS_TOOL_RESULT_CAP - cur,
                  "[网页 %s]\n标题: %s\n正文(Markdown, 已截断):\n%s\n[/网页]\n",
                  g_WaitingFetchUrl, (title && title[0]) ? title : "(无标题)",
                  (body && body[0]) ? body : "(空正文)");
@@ -1019,7 +1229,7 @@ void PollFetchStep() {
         const char* err = p2dsnet::GetFetchError();
         const char* safeErr = (err && err[0]) ? err : "unknown error";
         const size_t cur = strlen(toolResult);
-        snprintf(toolResult + cur, 32768 - cur,
+        snprintf(toolResult + cur, P2DS_TOOL_RESULT_CAP - cur,
                  "[抓取失败] 抓不到 %s: %s\n"
                  "(不要用同一个网址反复重试; 谷歌/搜索结果页/需要登录或靠 JS 渲染的站点"
                  "本来就抓不到, 直接告诉玩家读不了这一页)\n",

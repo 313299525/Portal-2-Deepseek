@@ -1,6 +1,10 @@
-﻿int TextWidthFont(const char* text, int tall) {
+﻿// 第两百一十七轮: 加了 font 参数 —— 中文/日文/俄文画的时候用的是 g_ChatFont, 用 g_Font(Lucida,
+// 没有 CJK 字形)量出来只是个近似值, 卡片宽度与输入框宽度都会偏窄, 末尾几个字被裁.
+// 调用方一律走 P2dsUi_03_Scale.inc 的 MeasureUiText() —— 它先过 Tr() 再挑真正的字体.
+int TextWidthFontEx(const char* text, int tall, HFont font) {
     if (!text || !text[0]) return 0;
     const int safeTall = (tall > 0) ? tall : 16;
+    const HFont useFont = font ? font : g_Font;
     float used = 0.0f;
     const char* s = text;
     const char* p = text;
@@ -9,14 +13,14 @@
         if (adv <= 0) break;
         float cw = 0.0f;
         const unsigned int cp = DecodeUtf8At(p);
-        if (GetKernedCharWidthFn && g_Font && g_Surface && cp != 0 && cp <= 0xFFFF) {
+        if (GetKernedCharWidthFn && useFont && g_Surface && cp != 0 && cp <= 0xFFFF) {
             const char* q = p;             // 前一字符起点(跳过后续字节)
             while (q > s && (static_cast<unsigned char>(q[-1]) & 0xC0) == 0x80) --q;
             const unsigned int prevCp = (q > s) ? DecodeUtf8At(q - 1) : 0;
             const char* n = p + adv;
             const unsigned int nextCp = (*n) ? DecodeUtf8At(n) : 0;
             float wide = 0.0f, abcA = 0.0f, abcC = 0.0f;
-            GetKernedCharWidthFn(g_Surface, g_Font, (wchar_t)cp, (wchar_t)prevCp,
+            GetKernedCharWidthFn(g_Surface, useFont, (wchar_t)cp, (wchar_t)prevCp,
                                  (wchar_t)nextCp, wide, abcA, abcC);
             cw = wide;
         }
@@ -47,7 +51,7 @@ void VoiceKeyBoxLabel(char* out, size_t cap) {
         upper[ui] = (c >= 'a' && c <= 'z') ? (char)(c - 'a' + 'A') : c;
     }
     upper[ui] = 0;
-    snprintf(out, cap, "%s (hold)", upper);
+    snprintf(out, cap, Tr("%s (hold)"), upper);
 }
 
 // 说话热键行几何(px = 弹窗左边): 文本框宽 = 文字宽 + 左右内边距(实时收放),
@@ -55,22 +59,22 @@ void VoiceKeyBoxLabel(char* out, size_t cap) {
 // 监听中按钮文字换成 Cancel(当下能做的就是退出监听), 其余时候是 Clear(清空绑定).
 void GetVoiceKeyRowGeometry(int px, char* label, size_t cap,
                             int& boxX0, int& boxX1, int& clrX0, int& clrX1) {
-    const int tall = (GetFontTall && g_Font && g_Surface)
-                     ? GetFontTall(g_Surface, g_Font) : S(24.0f);
+    const int tall = (GetFontTall && UiFont() && g_Surface)
+                     ? GetFontTall(g_Surface, UiFont()) : S(24.0f);
     const int padX = S(12.0f);          // 文本框左右内边距
     const int gap  = S(8.0f);           // 文本框与 Clear 按钮之间
     const char* clrText = g_VoiceKeyListening ? "Cancel" : "Clear";
 
     if (label && cap) VoiceKeyBoxLabel(label, cap);
 
-    int clrW = TextWidthFont(clrText, tall) + padX * 2;
+    int clrW = MeasureUiText(clrText, tall) + padX * 2;
     if (clrW < S(56.0f)) clrW = S(56.0f);     // 太窄不像按钮
 
     boxX0 = px + S(150.0f);
     const int rowRight = px + S(460.0f);
     const int maxBoxW = rowRight - gap - clrW - boxX0;   // 给 Clear 留的位置
 
-    int boxW = (label && cap) ? TextWidthFont(label, tall) + padX * 2 : S(120.0f);
+    int boxW = (label && cap) ? MeasureUiText(label, tall) + padX * 2 : S(120.0f);
     // 长键名(rightarrow 之类)先试试带 " (hold)", 放不下就只留键名
     if (label && cap && boxW > maxBoxW && !g_VoiceKeyListening && g_VoiceKey[0]) {
         char only[24];
@@ -78,7 +82,7 @@ void GetVoiceKeyRowGeometry(int px, char* label, size_t cap,
         for (; label[ui] && label[ui] != ' ' && ui + 1 < sizeof(only); ++ui) only[ui] = label[ui];
         only[ui] = 0;
         snprintf(label, cap, "%s", only);
-        boxW = TextWidthFont(label, tall) + padX * 2;
+        boxW = MeasureUiText(label, tall) + padX * 2;
     }
     if (boxW < S(80.0f)) boxW = S(80.0f);
     if (maxBoxW > S(20.0f) && boxW > maxBoxW) boxW = maxBoxW;
@@ -123,6 +127,7 @@ void GetWrappedLine(const char* src, int lineIdx, int textW, int tall,
 
 void AddChatLine(bool fromUser, const char* text) {
     if (g_ChatLineCount == P2DS_CHAT_MAX_LINES) {
+        ++g_ChatDropped;   // 浮层丢最旧一条: 让"上面还有 N 条"的提示能算数
         memmove(&g_ChatLines[0], &g_ChatLines[1],
                 sizeof(ChatLine) * (P2DS_CHAT_MAX_LINES - 1));
         g_ChatLineCount = P2DS_CHAT_MAX_LINES - 1;
@@ -477,7 +482,8 @@ void SyncChatEdit() {
 
     // 显示条件: 菜单/暂停场景 + 卡片未手动隐藏 + 未彻底淡出 + 卡片矩形有效
     // (autoplay 循环中不淡出, 2026-08-24)
-    bool faded = !(g_AutoPlay && g_AutoPlayLoop) &&
+    // 请求在飞(思考可能几十秒)时不淡出: 与卡片同一条规矩, 否则输入框会比卡片先消失
+    bool faded = !ChatSending() && !(g_AutoPlay && g_AutoPlayLoop) &&
                  (GetTickCount64() - g_LastChatTick) >
                  (P2DS_CHAT_FADE_AFTER + P2DS_CHAT_FADE_MS);
     bool show = InMenuOrPaused() && !g_ChatManualHidden && !faded &&
@@ -545,9 +551,20 @@ void SyncChatEdit() {
     int caretW = static_cast<int>(LOWORD(sel));
     if (caretW < 0) caretW = 0;
     if (caretW > wlen) caretW = wlen;
-    int utf8Len = WideCharToMultiByte(CP_UTF8, 0, wbuf, wlen,
-                                      g_ChatInput, sizeof(g_ChatInput) - 1,
-                                      nullptr, nullptr);
+    // 第两百零八轮: 编辑框上限是 1023 个宽字符, 这里是 1023 个字节 —— 原样转换的话
+    // 中文超过约 340 字时 WideCharToMultiByte 返回 0(缓冲不够), 自绘输入框整段变空
+    // (字其实还在原生框里). 二分出放得下的最长前缀, 保证镜像永远不空.
+    const int kMaxMirrorBytes = static_cast<int>(sizeof(g_ChatInput)) - 1;
+    int lo = 0, hi = wlen, best = 0;
+    while (lo <= hi) {
+        const int mid = (lo + hi) / 2;
+        const int need = WideCharToMultiByte(CP_UTF8, 0, wbuf, mid, nullptr, 0, nullptr, nullptr);
+        if (need > 0 && need <= kMaxMirrorBytes) { best = mid; lo = mid + 1; } else hi = mid - 1;
+    }
+    int utf8Len = (best > 0)
+                  ? WideCharToMultiByte(CP_UTF8, 0, wbuf, best, g_ChatInput, kMaxMirrorBytes, nullptr, nullptr)
+                  : 0;
+    if (utf8Len < 0) utf8Len = 0;
     g_ChatInput[(utf8Len > 0) ? utf8Len : 0] = 0;
     g_ChatCursor = (caretW <= 0) ? 0 : static_cast<size_t>(
         WideCharToMultiByte(CP_UTF8, 0, wbuf, caretW, nullptr, 0, nullptr, nullptr));
@@ -584,7 +601,7 @@ bool UiSwallowsMousePoint(int mx, int my);   // 定义在下面(先声明, 否�
 // 判定里再回头调引擎接口(IsPaused 那条链)是不安全的, 也可能是崩溃原因. 改成: 主线程每帧把要拦的
 // 矩形算好存进这几个整数(UiRebuildHitRects), 输入层只读它 + Win32 光标, 一次引擎调用都不做.
 int  g_UiHitCount = 0;
-int  g_UiHitRect[8][4];   // 第百五十五轮: 6 -> 8(加了屏幕 UI 精灵那一片)
+int  g_UiHitRect[12][4];   // 第百五十五轮: 6 -> 8(加了屏幕 UI 精灵那一片)
 bool g_UiHitReady = false;
 
 void UiRebuildHitRects() {
@@ -600,16 +617,36 @@ void UiRebuildHitRects() {
         g_UiHitRect[g_UiHitCount][3] = g_ChatCardY1;
         ++g_UiHitCount;
     }
+    // 第两百一十六轮(玩家 m07810): 欢迎卡片也算我们的界面 —— 它盖在屏幕正中, 不拦的话点卡片上的
+    // 按钮会同时按到游戏里的东西(玩家要的就是"像其它 UI 一样不会误触"). 矩形由 DrawWelcome 每帧写.
+    if (g_WelcomeShow && g_WelcomeCardX1 > g_WelcomeCardX0 &&
+        g_WelcomeCardY1 > g_WelcomeCardY0 && g_UiHitCount < 12) {
+        g_UiHitRect[g_UiHitCount][0] = g_WelcomeCardX0;
+        g_UiHitRect[g_UiHitCount][1] = g_WelcomeCardY0;
+        g_UiHitRect[g_UiHitCount][2] = g_WelcomeCardX1;
+        g_UiHitRect[g_UiHitCount][3] = g_WelcomeCardY1;
+        ++g_UiHitCount;
+    }
     // 第百五十五轮(玩家 m03406): 屏幕 UI 模式的精灵压在所有面板上面, 点它也归我们 ——
     // 同样放在下面那句早退之前, 所以游玩中也拦(它就画在游玩画面上).
     if (SpriteUiGetRect(g_UiHitRect[g_UiHitCount])) ++g_UiHitCount;
-    if (!ButtonsVisible() && !PathUiVisibleNow() && !SceneUiVisibleNow()) {
+    if (!ButtonsVisible() && !PathUiVisibleNow() && !SceneUiVisibleNow() && !CrossUiVisibleNow()) {
         g_UiHitReady = (g_UiHitCount > 0);
         return;   // 游玩中我们的按钮不显示, 只拦聊天卡片那一片
     }
     int bx = 0, by = 0, rad = 0;
     if (PathUiGetRect(g_UiHitRect[g_UiHitCount])) ++g_UiHitCount;
     if (SceneUiGetRect(g_UiHitRect[g_UiHitCount])) ++g_UiHitCount;
+    if (CrossUiVisibleNow() && g_UiHitCount < 8) {
+        int cx0 = 0, cy0 = 0, cx1 = 0, cy1 = 0;
+        if (CrossUiGetRect(cx0, cy0, cx1, cy1)) {
+            g_UiHitRect[g_UiHitCount][0] = cx0;
+            g_UiHitRect[g_UiHitCount][1] = cy0;
+            g_UiHitRect[g_UiHitCount][2] = cx1;
+            g_UiHitRect[g_UiHitCount][3] = cy1;
+            ++g_UiHitCount;
+        }
+    }
     if (ButtonsVisible()) {
         GetCircleButtonGeom(bx, by, rad);
         g_UiHitRect[g_UiHitCount][0] = bx - rad; g_UiHitRect[g_UiHitCount][1] = by - rad;
@@ -655,10 +692,16 @@ bool UiCursorOverOurUi() {
 bool UiSwallowsMousePoint(int mx, int my) {
     // 游戏不在前台时一律放行: 那是玩家在切回游戏, 别把激活的那一下吃掉
     if (s_GameWindow && GetForegroundWindow() != s_GameWindow) return false;
+    // 第两百一十六轮(玩家 m07810): 欢迎卡片上的点击归我们(它盖在屏幕中央, 底下的游戏按钮不许被按到)
+    if ((g_WelcomeShow || g_WelcomeCloseRequested) &&
+        g_WelcomeCardX1 > g_WelcomeCardX0 && g_WelcomeCardY1 > g_WelcomeCardY0 &&
+        mx >= g_WelcomeCardX0 && mx <= g_WelcomeCardX1 &&
+        my >= g_WelcomeCardY0 && my <= g_WelcomeCardY1) return true;
     // 第百五十五轮: 屏幕 UI 精灵在最上层, 先认它再认面板(面板里的点击也要让开, 见 14b/14d)
     if (SpriteUiCoversPoint(mx, my)) return true;
     if (PathUiWantsMouse(mx, my)) return true;              // 路线编辑器面板
-    if (SceneUiWantsMouse(mx, my)) return true;             // 情境面板              // 路线编辑器面板
+    if (SceneUiWantsMouse(mx, my)) return true;
+    if (CrossUiWantsMouse(mx, my)) return true;              // 准星面板(第百六十四轮)             // 情境面板              // 路线编辑器面板
     // 聊天卡片: 和路线编辑器同样处理 —— 卡片上的点击/滚轮归我们, 不再同时按到引擎的按钮或开火
     if (g_ChatDragging) return true;                        // 拖动期间一律不放行(光标可能已经拖到卡片外)
     if (g_ChatCardX1 > g_ChatCardX0 && g_ChatCardY1 > g_ChatCardY0 &&
@@ -685,11 +728,19 @@ bool UiSwallowsMousePoint(int mx, int my) {
 }
 
 LRESULT CALLBACK GameWndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam) {
-    // 第百四十二轮: 欢迎页面 —— 任意键 / 鼠标键立刻关掉(只清标记, 消息照常放行)
+    // 第百四十二轮: 欢迎页面. 第两百一十六轮(玩家 m07810): **鼠标点击不再关掉卡片** ——
+    // 以前点别处它就消失, 玩家抱怨"入口没了"; 现在只有键盘按键还关(那是明确要它走),
+    // 卡片上的语言栏/立即更新照旧生效, 其它点击被 UiSwallowsMousePoint 吞掉(不漏给底下的游戏按钮).
     if (g_WelcomeShow && GetTickCount64() >= g_WelcomeShowAt + 600 &&
-        (msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN || msg == WM_LBUTTONDOWN ||
-         msg == WM_RBUTTONDOWN || msg == WM_MBUTTONDOWN || msg == WM_XBUTTONDOWN)) {
+        (msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN)) {
         g_WelcomeShow = false;
+    }
+    if (g_WelcomeShow && msg == WM_LBUTTONDOWN && GetTickCount64() >= g_WelcomeShowAt + 600) {
+        // 第两百一十六轮之三: 右上角 X 优先(玩家自己的关闭入口); 没命中才轮到语言栏/立即更新
+        if (!WelcomeCloseClicked(g_MouseX, g_MouseY)) {
+            WelcomeLangClicked(g_MouseX, g_MouseY);
+            WelcomeUpdateClicked(g_MouseX, g_MouseY);
+        }
     }
     // 玩家 m08787 实测: 滚轮不漏了(走的是下面那几条窗口消息), 左键还漏 ⇒ 按键走的是另一条路.
     // 原始输入(WM_INPUT)把按键/滚轮放在同一个结构的 usButtonFlags 里; 纯移动(f == 0)必须照常
@@ -708,8 +759,14 @@ LRESULT CALLBACK GameWndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam) 
                 const bool downBits = (f & (RI_MOUSE_LEFT_BUTTON_DOWN | RI_MOUSE_RIGHT_BUTTON_DOWN |
                                            RI_MOUSE_MIDDLE_BUTTON_DOWN | RI_MOUSE_BUTTON_4_DOWN |
                                            RI_MOUSE_BUTTON_5_DOWN)) != 0;
-                if (g_WelcomeShow && downBits && GetTickCount64() >= g_WelcomeShowAt + 600)
-                    g_WelcomeShow = false;   // 欢迎页面: 一点就关(亮起 600 ms 内不算, 见 g_WelcomeShowAt)
+                if (g_WelcomeShow && downBits && GetTickCount64() >= g_WelcomeShowAt + 600) {
+                    // 第两百一十六轮: 点击只触发卡片上的按钮, 不再关卡片(见 GameWndProc 里那段说明);
+                    // 之三: X 是例外 —— 玩家点了就真关
+                    if (!WelcomeCloseClicked(g_MouseX, g_MouseY)) {
+                        WelcomeLangClicked(g_MouseX, g_MouseY);
+                        WelcomeUpdateClicked(g_MouseX, g_MouseY);
+                    }
+                }
                 const bool upBits = (f & (RI_MOUSE_LEFT_BUTTON_UP | RI_MOUSE_RIGHT_BUTTON_UP |
                                           RI_MOUSE_MIDDLE_BUTTON_UP | RI_MOUSE_BUTTON_4_UP |
                                           RI_MOUSE_BUTTON_5_UP)) != 0;
